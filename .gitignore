@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# 运行日志与临时文件
+*.log
+*.tmp
+*.tmp/
+
+# 运行时缓存/草稿（可由工具重新生成，不入库）
+sprites/
+drafts/
