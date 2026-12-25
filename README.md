@@ -3,6 +3,10 @@
 北斗冒险岛 v83 的 Web 地图编辑器，[HaCreator](https://github.com/HA-client/HaSuite) 的 Web 重构版。
 直接读写北斗客户端散装 `img` 文件与服务端 WZ XML，双端同步，无需手动转换格式。
 
+「北斗」是 GitHub 组织 [BeiDouMS](https://github.com/BeiDouMS) 开发的冒险岛 GMS v83 服务端项目：
+服务端 [BeiDou-Server](https://github.com/BeiDouMS/BeiDou-Server) 基于 [Cosmic](https://github.com/P0nk/Cosmic)
+汉化优化，客户端可从其 [Release](https://github.com/BeiDouMS/BeiDou-Server/releases) 下载。
+
 前端为原生 JavaScript + Canvas 2D，后端为 Python 标准库 HTTP 服务，无任何构建步骤，clone 即用。
 
 ## 功能特性
@@ -22,9 +26,9 @@
 
 | 组件 | 说明 |
 | --- | --- |
-| 北斗 v83 客户端 | 散装目录结构 `Data/**/*.img`（Map / Obj / Mob / Npc 等） |
-| 北斗服务端 | `gms-server`，含 `wz/` 与 `wz-zh-CN/` 的 `Map.wz` XML |
-| wzcli 工具 | `tools/wzcli`，用于精灵 PNG 导出与素材写入（`exportpng` / `addpiece`） |
+| 北斗 v83 客户端 | 散装目录结构 `Data/**/*.img`（Map / Obj / Mob / Npc 等），见 [BeiDou-Server Releases](https://github.com/BeiDouMS/BeiDou-Server/releases) |
+| 北斗服务端 | [BeiDou-Server](https://github.com/BeiDouMS/BeiDou-Server) 的 `gms-server`（基于 [Cosmic](https://github.com/P0nk/Cosmic) 汉化优化），含 `wz/` 与 `wz-zh-CN/` 的 `Map.wz` XML |
+| wzcli 工具 | `tools/wzcli`，本编辑器配套的自研 C# CLI，基于 [MapleLib](https://github.com/HA-client/HaSuite) 编译，用于精灵 PNG 导出与素材写入（`exportpng` / `addpiece`） |
 | Python | 3.8+ |
 | Python 依赖 | `Pillow`、`pycryptodome` |
 
@@ -119,7 +123,14 @@ webmap/
 
 ### wzcli（C# 工具，基于 MapleLib net48）
 
-位于 `tools/wzcli/wzcli.exe`，是精灵导出与素材写入的主力工具：
+位于 `tools/wzcli/wzcli.exe`，是本编辑器配套的自研 CLI（单文件源码 `wzcli.cs`，非公开仓库），
+通过引用 MapleLib.dll 编译：
+
+```
+csc.exe /r:MapleLib.dll /out:wzcli.exe wzcli.cs
+```
+
+它是精灵导出与素材写入的主力工具：
 
 ```
 wzcli listwz <List.wz>                     列出条目
@@ -180,6 +191,7 @@ import wzimg
 
 ## 致谢
 
+- [BeiDouMS/BeiDou-Server](https://github.com/BeiDouMS/BeiDou-Server) —— 北斗服务端项目（基于 [Cosmic](https://github.com/P0nk/Cosmic) 汉化优化），本编辑器的目标平台
 - [HaCreator](https://github.com/HA-client/HaSuite) / [MapleLib](https://github.com/HA-client/HaSuite) —— WZ 格式解析与地图编辑的参考实现
 - `draw_layer` 背景渲染公式对照 HaCreator / MapleLib 源码逆向核实
 
