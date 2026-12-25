@@ -28,7 +28,7 @@
 | --- | --- |
 | 北斗 v83 客户端 | 散装目录结构 `Data/**/*.img`（Map / Obj / Mob / Npc 等），见 [BeiDou-Server Releases](https://github.com/BeiDouMS/BeiDou-Server/releases) |
 | 北斗服务端 | [BeiDou-Server](https://github.com/BeiDouMS/BeiDou-Server) 的 `gms-server`（基于 [Cosmic](https://github.com/P0nk/Cosmic) 汉化优化），含 `wz/` 与 `wz-zh-CN/` 的 `Map.wz` XML |
-| wzcli 工具 | `tools/wzcli`，本编辑器配套的自研 C# CLI，基于 [MapleLib](https://github.com/HA-client/HaSuite) 编译，用于精灵 PNG 导出与素材写入（`exportpng` / `addpiece`） |
+| wzcli 工具 | 源码见 [tools/wzcli/wzcli.cs](tools/wzcli/wzcli.cs)，本编辑器配套的自研 C# CLI，基于 [MapleLib](https://github.com/HA-client/HaSuite) 编译，用于精灵 PNG 导出与素材写入（`exportpng` / `addpiece`） |
 | Python | 3.8+ |
 | Python 依赖 | `Pillow`、`pycryptodome` |
 
@@ -123,8 +123,8 @@ webmap/
 
 ### wzcli（C# 工具，基于 MapleLib net48）
 
-位于 `tools/wzcli/wzcli.exe`，是本编辑器配套的自研 CLI（单文件源码 `wzcli.cs`，非公开仓库），
-通过引用 MapleLib.dll 编译：
+本编辑器配套的自研 CLI，源码已随本仓库开源：[tools/wzcli/wzcli.cs](tools/wzcli/wzcli.cs)，
+单文件、无其它依赖，引用 MapleLib.dll（出自 [HaSuite](https://github.com/HA-client/HaSuite)，本仓库不随附）编译：
 
 ```
 csc.exe /r:MapleLib.dll /out:wzcli.exe wzcli.cs
