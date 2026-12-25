@@ -44,7 +44,7 @@ pip install pillow pycryptodome
 
 | 常量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `GMS` | `E:\ZCodeWS\MXD\GMS083` | 北斗客户端 + 服务端根目录，其余路径均由它派生 |
+| `GMS` | （按本机北斗目录填写，如 `D:\BeiDou`） | 北斗客户端 + 服务端根目录，其余路径均由它派生 |
 | `CUSTOM_MAPS_FILE` | `../scripts/custom_maps.txt` | 可编辑地图白名单，每行一个 9 位编号，`#` 为注释；修改即时生效，无需重启 |
 | `WZCLI_DIR` | `../tools/wzcli` | wzcli 工具目录 |
 
