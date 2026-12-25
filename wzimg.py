@@ -509,7 +509,11 @@ class Writer:
                     self.u8(0)
                 self.w(n.png_raw or b"")
             self._extended(None, body)
-        elif k in ("convex", "sound", "long"):
+        elif k == "sound":
+            # Sound_DX8: 扩展头后直接跟 Sound_DX8 envelope (GUID + wavFormat + MP3)
+            self.u8(0x09)
+            self._extended("Sound_DX8", lambda: self.w(n.png_raw or b""))
+        elif k in ("convex", "long"):
             raise WzParseError(f"writer does not support {k} yet")
         else:
             raise WzParseError(f"unknown kind {k}")

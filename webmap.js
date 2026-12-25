@@ -1,4 +1,4 @@
-// webmap.js v4 - 北斗地图编辑器 (图层系统重构版)
+// webmap.js v4.1 - 北斗地图编辑器 (图层系统重构版 + BGM 修改/试听)
 // 交互: 左键=选择/拖拽(限激活层) | 空白拖=框选(限激活层) | 空格/中键拖=平移 | 滚轮=缩放
 //       素材点击=放置模式(横幅提示 · 单击放置一次 · Shift=连放 · ESC/右键=取消)
 // 图层: 背景/地板/贴图/前景/生命/绳梯立足点/传送门 — 渲染顺序固定, 激活层决定拾取/放置/工具
@@ -35,6 +35,14 @@ function saveObjFilter() { localStorage.setItem("bd_obj_filter", objLayerFilter.
 let lifeCat = "mob";
 let lastAssetLayer = null;
 let libCache = { obj: null, back: null, mob: null, npc: null };
+let BGMS = [];          // 客户端 Sound/Bgm*.img 全部曲目 ('<img>/<sound>')
+let bgmAudio = null;    // 本机试听 Audio 实例
+let bgmBlobUrl = null;  // 试听未导入本地 MP3 时创建的 blob URL
+let pendingBgmFiles = new Map();  // 'pending:<相对路径>' -> {file, path, folder, name, importedBgm}
+let selectedBgm = "";   // 下拉当前选中的值 ('pending:...' 或 '<img>/<sound>')
+let bgmViewItems = [];  // 当前过滤后的曲目条目 [{value, text, kind}]
+let bgmViewCounts = { orig: 0, custom: 0, pending: 0 };
+let bgmViewLimit = 150; // 分批渲染条数 (滚动到底自动追加, 无总量上限)
 const ANIM_DEFAULT_MS = 100;
 // 磁性吸附 (默认开): 只在鼠标拖动/点击放置时生效, 属性面板输入坐标 / 粘贴不吸附
 let snapOn = localStorage.getItem("bd_snap") !== "0";
@@ -356,6 +364,7 @@ async function load() {
     view.y = Math.max(MAP_VR.top, Math.min(view.y, MAP_VR.bottom - cv.height / view.z));
     setStatus("MAP=" + MAP.layers.length + " 层, 精灵集=" + Object.keys(SPRITES).length + " — 加载图片...");
     initLayerSystem();
+    refreshBgmUI();
     try { renderTools(); renderAssetArea(); renderImportedView(); } catch (pe) { setStatus("面板渲染异常: " + (pe.message || pe)); console.error(pe); }
     collectImages();
     requestAnimationFrame(animTick);
@@ -1375,6 +1384,7 @@ function redo() {
 }
 // 撤销/重做后同步选中态与属性面板 (否则面板停在旧值; 被撤销掉的条目若还被选中则取消选中)
 function syncSelAfterHistory() {
+  refreshBgmUI();
   selBatch = selBatch.filter(b => b.list && b.list.indexOf(b.entry) >= 0);
   if (sel && sel.entry && sel.list && sel.list.indexOf(sel.entry) < 0) {
     sel = null;
@@ -2190,13 +2200,297 @@ async function openLifeFrames(n) {
   setStatus(showKeys.length + " 帧 — 点击帧后画布放置");
 }
 
+// ---------- 地图 BGM (info.bgm) ----------
+function currentBgm() {
+  const info = MAP && MAP.sections && MAP.sections.info;
+  const c = info && (info.children || []).find(x => x.name === "bgm");
+  return c ? String(c.value || "") : "";
+}
+function buildBgmView() {
+  const cur = currentBgm();
+  const kw = (($s("bgmSearch").value || "").trim().toLowerCase());
+  const orig = BGMS.filter(n => !n.startsWith("BgmCustom/") && (!kw || n.toLowerCase().includes(kw)));
+  const custom = BGMS.filter(n => n.startsWith("BgmCustom/") && (!kw || n.toLowerCase().includes(kw)));
+  const pending = [...pendingBgmFiles.entries()].filter(([, it]) =>
+    !it.importedBgm && (!kw || (it.folder + "/" + it.name + " " + it.path).toLowerCase().includes(kw)));
+  bgmViewCounts = { orig: orig.length, custom: custom.length, pending: pending.length };
+  bgmViewItems = [];
+  for (const n of orig) bgmViewItems.push({ value: n, text: n, kind: "orig" });
+  for (const n of custom) bgmViewItems.push({ value: n, text: "★ " + n.slice(10), kind: "custom" });
+  for (const [k, it] of pending) bgmViewItems.push({ value: k, text: "★ (待导入) " + it.folder + "/" + it.name, kind: "pending" });
+  if (cur && !BGMS.includes(cur) && !pendingBgmFiles.has(cur)) {
+    bgmViewItems.push({ value: cur, text: cur + " (当前 · 曲库未收录)", kind: "orig" });
+  }
+  return { orig, custom, pending, kw };
+}
+function updateBgmPickBtn() {
+  const b = $s("bgmPickBtn"); if (!b) return;
+  const it = bgmViewItems.find(x => x.value === selectedBgm);
+  b.textContent = it ? it.text : (selectedBgm || "选择曲目");
+  b.title = b.textContent;
+}
+function renderBgmListSlice() {
+  const list = $s("bgmList"); if (!list) return;
+  const st = list.scrollTop;
+  const frag = document.createDocumentFragment();
+  let curSec = "";
+  for (const it of bgmViewItems.slice(0, bgmViewLimit)) {
+    if (it.kind === "orig" && curSec !== "orig") {
+      curSec = "orig";
+      const gh = document.createElement("div");
+      gh.className = "bgm-gh"; gh.textContent = "原有 BGM (" + bgmViewCounts.orig + ")";
+      frag.appendChild(gh);
+    } else if (it.kind !== "orig" && curSec !== "folder") {
+      curSec = "folder";
+      const sep = document.createElement("div");
+      sep.className = "bgm-sep"; sep.textContent = "──────── 导入文件夹 BGM ────────";
+      frag.appendChild(sep);
+      const gh = document.createElement("div");
+      gh.className = "bgm-gh";
+      gh.textContent = "导入文件夹 BGM (" + (bgmViewCounts.custom + bgmViewCounts.pending) + ")";
+      frag.appendChild(gh);
+    }
+    const d = document.createElement("div");
+    d.className = "bgm-it" + (it.value === selectedBgm ? " on" : "");
+    d.textContent = it.text; d.title = it.text; d.dataset.value = it.value;
+    frag.appendChild(d);
+  }
+  list.innerHTML = "";
+  list.appendChild(frag);
+  list.scrollTop = st;
+  const more = $s("bgmMore");
+  if (more) {
+    more.textContent = bgmViewItems.length > bgmViewLimit
+      ? "已显示 " + bgmViewLimit + " / " + bgmViewItems.length + " 首 · 滚动到底加载更多"
+      : (bgmViewItems.length ? "共 " + bgmViewItems.length + " 首" : "无匹配曲目");
+  }
+}
+function setSelectedBgm(v) {
+  if (selectedBgm !== v && bgmAudio) stopBgmPreview();
+  selectedBgm = v || "";
+  updateBgmPickBtn();
+  const list = $s("bgmList");
+  if (list) list.querySelectorAll(".bgm-it").forEach(el =>
+    el.classList.toggle("on", el.dataset.value === selectedBgm));
+}
+function renderBgmSelect(keepSelection) {
+  const { orig, custom, pending, kw } = buildBgmView();
+  const has = v => bgmViewItems.some(x => x.value === v);
+  if (keepSelection && has(selectedBgm)) {
+    // 搜索过滤时尽量保留当前选中的曲目
+  } else {
+    selectedBgm = (kw && has(selectedBgm)) ? selectedBgm :
+      (kw ? (orig[0] || custom[0] || (pending[0] && pending[0][0]) || "")
+          : (currentBgm() || orig[0] || custom[0] || (pending[0] && pending[0][0]) || ""));
+  }
+  bgmViewLimit = 150;
+  updateBgmPickBtn();
+  renderBgmListSlice();
+}
+function refreshBgmUI() {
+  const cur = currentBgm();
+  const curEl = $s("bgmCur"), btn = $s("bgmApply");
+  if (!curEl || !btn) return;
+  curEl.textContent = cur || "(无)";
+  curEl.title = cur;
+  // 折叠时标题行右侧始终显示当前地图 BGM 名称
+  const sum = $s("sectInfo_bgm");
+  if (sum) { sum.textContent = cur || "(未设置 BGM)"; sum.title = cur || "未设置 BGM"; }
+  renderBgmSelect();
+  btn.disabled = !mapEditable;
+  btn.title = mapEditable ? "把所选曲目写入地图 info.bgm" : "只读地图不可修改 BGM";
+}
+async function loadBgmList() {
+  try {
+    const j = await fetchJSON("/api/bgms?t=" + Date.now());
+    BGMS = j.bgms || [];
+    refreshBgmUI();
+  } catch (e) {
+    const h = $s("bgmHint"); if (h) h.textContent = "曲目列表加载失败: " + (e.message || e);
+  }
+}
+function setMapBgm(name) {
+  if (!MAP) return;
+  name = String(name || "").trim();
+  if (!name) { toast("请先选择曲目"); return; }
+  if (BGMS.length && !BGMS.includes(name) && name !== currentBgm()) {
+    toast("曲库中找不到: " + name); return;
+  }
+  if (!MAP.sections) MAP.sections = {};
+  const info = MAP.sections.info || (MAP.sections.info = { kind: "sub", name: "info", children: [] });
+  if (!Array.isArray(info.children)) info.children = [];
+  const c = info.children.find(x => x.name === "bgm");
+  const old = c ? String(c.value || "") : "";
+  if (old === name) { toast("BGM 未变化: " + name); return; }
+  pushHistory({ type: "field", items: [{ entry: info, name: "bgm", oldValue: old, existed: !!c, kind: "string" }] });
+  if (c) { c.kind = "string"; c.value = name; }
+  else info.children.push({ kind: "string", name: "bgm", value: name });
+  markDirty(); refreshBgmUI(); draw();
+  toast("地图 BGM → " + name + " (Ctrl+S 存草稿, 再点导入双端生效)");
+}
+function stopBgmPreview() {
+  const a = bgmAudio; bgmAudio = null;
+  if (a) { a.pause(); try { a.removeAttribute("src"); a.load(); } catch (e) {} }
+  if (bgmBlobUrl) { URL.revokeObjectURL(bgmBlobUrl); bgmBlobUrl = null; }
+  const b = $s("bgmPlay"); if (b) { b.textContent = "▶ 试听"; b.className = "gray"; }
+}
+function toggleBgmPreview() {
+  if (bgmAudio) { stopBgmPreview(); return; }
+  const name = selectedBgm;
+  if (!name) { toast("没有可试听的曲目"); return; }
+  let src = "/api/bgm/audio?name=" + encodeURIComponent(name), label = name;
+  if (name.startsWith("pending:")) {
+    const it = pendingBgmFiles.get(name);
+    if (!it) { toast("待导入曲目已失效"); return; }
+    bgmBlobUrl = URL.createObjectURL(it.file);
+    src = bgmBlobUrl;
+    label = it.folder + "/" + it.name + " (待导入)";
+  }
+  const a = new Audio(src);
+  a.volume = 0.6;
+  bgmAudio = a;
+  a.onended = () => { if (bgmAudio === a) stopBgmPreview(); };
+  a.onerror = () => { if (bgmAudio === a) { toast("音频解码失败: " + label); stopBgmPreview(); } };
+  a.play().then(() => {
+    if (bgmAudio !== a) return;
+    const b = $s("bgmPlay"); if (b) { b.textContent = "■ 停止"; b.className = "red"; }
+    setStatus("试听 BGM: " + label);
+  }).catch(e => { toast("试听失败: " + (e.message || e)); if (bgmAudio === a) stopBgmPreview(); });
+}
+function readFileB64(f) {
+  return new Promise((res, rej) => {
+    const rd = new FileReader();
+    rd.onload = () => res(String(rd.result || "").split(",")[1] || "");
+    rd.onerror = () => rej(new Error("读取失败: " + f.name));
+    rd.readAsDataURL(f);
+  });
+}
+// 选文件夹仅在下拉框列出候选曲目, 不写入客户端/服务端
+function selectBgmDir() {
+  const inp = $s("bgmDir"), st = $s("bgmImpStatus");
+  const files = Array.from(inp.files || []).filter(f => /\.mp3$/i.test(f.name));
+  if (!files.length) { toast("所选文件夹内没有 MP3 文件"); return; }
+  const prev = pendingBgmFiles;
+  pendingBgmFiles = new Map();
+  for (const f of files) {
+    const path = f.webkitRelativePath || f.name;
+    const parts = path.replace(/\\/g, "/").split("/");
+    const key = "pending:" + path;
+    const old = prev.get(key);
+    pendingBgmFiles.set(key, {
+      file: f, path, folder: parts.length > 1 ? parts[0] : "(根目录)", name: f.name,
+      importedBgm: old ? old.importedBgm : null
+    });
+  }
+  $s("bgmSearch").value = "";
+  renderBgmSelect();
+  const firstKey = "pending:" + (files[0].webkitRelativePath || files[0].name);
+  if (pendingBgmFiles.has(firstKey)) setSelectedBgm(firstKey);
+  st.textContent = "已列出 " + files.length + " 首（尚未导入）· 可试听；点「应用」才导入所选那一首并写入地图";
+  toast("已列出 " + files.length + " 首待导入 MP3");
+  inp.value = "";
+}
+// 点「应用」时才按需导入选中的那一首, 再写入地图 info.bgm
+async function applyBgmSelection() {
+  const name = selectedBgm;
+  if (!name) { toast("请先选择曲目"); return; }
+  if (!name.startsWith("pending:")) { setMapBgm(name); return; }
+  const it = pendingBgmFiles.get(name);
+  if (!it) { toast("待导入曲目已失效"); return; }
+  if (it.importedBgm) { setMapBgm(it.importedBgm); return; }
+  if (!mapEditable) { toast("只读地图不可修改 BGM"); return; }
+  if (it.file.size > 15 * 1024 * 1024) { toast("MP3 超过 15MB: " + it.file.name); return; }
+  const st = $s("bgmImpStatus"), btn = $s("bgmApply");
+  btn.disabled = true; st.textContent = "正在导入 " + it.folder + "/" + it.name + " ...";
+  try {
+    const b64 = await readFileB64(it.file);
+    const r = await postJSON("/api/bgm/import", { files: [{ path: it.path, data: b64 }] });
+    if (!r.ok || !r.tracks || !r.tracks.length) throw new Error(r.error || "导入失败");
+    const real = r.tracks[0].bgm;
+    it.importedBgm = real;
+    BGMS = r.bgms || BGMS;
+    stopBgmPreview();
+    setMapBgm(real);
+    setSelectedBgm(real);
+    st.textContent = "✅ 已转码导入 " + real + " 并写入当前地图 info.bgm（Ctrl+S 存草稿 → 🚀 导入双端后生效）";
+  } catch (e) {
+    st.textContent = "导入失败: " + (e.message || e);
+    toast("BGM 导入失败: " + (e.message || e));
+  } finally {
+    btn.disabled = false;
+  }
+}
+$s("bgmSearch").oninput = () => { $s("bgmPicker").classList.add("open"); renderBgmSelect(true); };
+$s("bgmPickBtn").onclick = () => {
+  const p = $s("bgmPicker");
+  p.classList.toggle("open");
+  if (p.classList.contains("open")) renderBgmListSlice();
+};
+$s("bgmPickBtn").onkeydown = e => {
+  if (e.key === "Enter" || e.key === " ") { e.preventDefault(); $s("bgmPickBtn").click(); }
+};
+$s("bgmList").onclick = e => {
+  const it = e.target.closest(".bgm-it");
+  if (!it) return;
+  setSelectedBgm(it.dataset.value);
+  $s("bgmPicker").classList.remove("open");
+};
+$s("bgmList").onscroll = e => {
+  const el = e.target;
+  if (el.scrollTop + el.clientHeight >= el.scrollHeight - 40 && bgmViewLimit < bgmViewItems.length) {
+    bgmViewLimit += 150;
+    renderBgmListSlice();
+  }
+};
+document.addEventListener("click", e => {
+  if (!e.target.closest("#bgmPicker")) $s("bgmPicker").classList.remove("open");
+});
+$s("bgmPlay").onclick = toggleBgmPreview;
+$s("bgmApply").onclick = applyBgmSelection;
+$s("bgmImportDir").onclick = () => $s("bgmDir").click();
+$s("bgmDir").onchange = selectBgmDir;
+
+// ---------- 右侧菜单伸缩 ----------
+function initSections() {
+  document.querySelectorAll(".sect").forEach(sec => {
+    if (sec.dataset.wrapped) return;
+    const key = sec.dataset.sect || "sect";
+    const h = sec.querySelector("h3");
+    if (!h) return;
+    const body = document.createElement("div");
+    body.className = "sect-b";
+    while (h.nextSibling) body.appendChild(h.nextSibling);
+    sec.appendChild(body);
+    const head = document.createElement("div");
+    head.className = "sect-h";
+    const ar = document.createElement("span");
+    ar.className = "ar";
+    const info = document.createElement("span");
+    info.className = "sect-info";
+    info.id = "sectInfo_" + key;
+    head.append(ar, h, info);
+    sec.insertBefore(head, body);
+    sec.dataset.wrapped = "1";
+    const stored = localStorage.getItem("bd_sect_" + key);
+    const collapsed = stored === null ? key === "bgm" : stored === "1";
+    sec.classList.toggle("collapsed", collapsed);
+    ar.textContent = collapsed ? "▸" : "▾";
+    head.onclick = () => {
+      const now = sec.classList.toggle("collapsed");
+      ar.textContent = now ? "▸" : "▾";
+      localStorage.setItem("bd_sect_" + key, now ? "1" : "0");
+    };
+  });
+}
+
 // ---------- 草稿箱 / 导入双端 ----------
 function collectBody() {
   return {
     map: currentMap,
     layers: MAP.layers,
     sections: { life: MAP.sections.life, portal: MAP.sections.portal, foothold: MAP.sections.foothold,
-                seat: MAP.sections.seat, back: MAP.sections.back, ladderRope: MAP.sections.ladderRope }
+                seat: MAP.sections.seat, back: MAP.sections.back, ladderRope: MAP.sections.ladderRope },
+    info: MAP.sections.info
   };
 }
 async function saveDraft() {
@@ -2239,7 +2533,7 @@ function renderDrafts(list) {
   for (const d of list) {
     const row = document.createElement("div"); row.className = "drow";
     const t = document.createElement("div"); t.className = "dt";
-    t.textContent = (d.note ? d.note + " · " : "") + fmtDraftTime(d.ts) + " · 图" + d.map + " · obj" + d.objs + "/tile" + d.tiles;
+    t.textContent = (d.note ? d.note + " · " : "") + fmtDraftTime(d.ts) + " · 图" + d.map + " · obj" + d.objs + "/tile" + d.tiles + (d.bgm ? " · ♪" + d.bgm : "");
     t.title = d.file + " (" + Math.round((d.size || 0) / 1024) + " KB)";
     const bL = document.createElement("button"); bL.textContent = "载入"; bL.className = "gray";
     bL.onclick = () => loadDraft(d.file);
@@ -2268,7 +2562,7 @@ async function loadDraft(file) {
     sel = null; selBatch = []; dragRect = null; sel = null;
     $s("btnDel").disabled = true; $s("selPrev").style.display = "none";
     $s("props").innerHTML = '<div class="hint">已载入草稿</div>';
-    computeMapCenter(); refreshLayerCounts(); initLayerSystem(); renderTools(); renderAssetArea(); draw();
+    computeMapCenter(); refreshLayerCounts(); initLayerSystem(); refreshBgmUI(); renderTools(); renderAssetArea(); draw();
     dirty = false; pendingApply = true; lastDraftFile = file; updateTitle();
     toast("草稿已载入 (尚未导入双端): " + file);
   } catch (e) { toast("载入草稿失败: " + (e.message || e)); }
@@ -2346,13 +2640,17 @@ function updateMapBadge() {
 
 // ---------- 侧边栏收起 ----------
 let panelCollapsed = localStorage.getItem("bd_panel_hidden") === "1";
+function syncCanvasSize() {
+  // 画布尺寸始终跟随 #left 的实际宽度, 避免收起/展开侧边栏后残留黑边
+  cv.width = Math.max(300, $s("left").clientWidth || innerWidth - (panelCollapsed ? 0 : 320));
+  cv.height = innerHeight;
+}
 function applyPanel() {
   document.body.classList.toggle("pv-collapsed", panelCollapsed);
   const t = $s("panelToggle");
   t.textContent = panelCollapsed ? "«" : "»";
   t.title = panelCollapsed ? "展开侧边栏" : "收起侧边栏";
-  cv.width = Math.max(300, innerWidth - (panelCollapsed ? 0 : 320));
-  cv.height = innerHeight;
+  syncCanvasSize();
   previewPos = null;   // 画布尺寸变化 → 取景框回中铺满
   draw();
 }
@@ -2474,8 +2772,8 @@ $s("impBtn").onclick = async () => {
 };
 
 // ---------- 鼠标交互 ----------
-cv.width = Math.max(300, innerWidth - (panelCollapsed ? 0 : 320)); cv.height = innerHeight;
-addEventListener("resize", () => { cv.width = Math.max(300, innerWidth - (panelCollapsed ? 0 : 320)); cv.height = innerHeight; previewPos = null; draw(); });
+syncCanvasSize();
+addEventListener("resize", () => { syncCanvasSize(); previewPos = null; draw(); });
 
 cv.addEventListener("wheel", e => {
   e.preventDefault();
@@ -2858,7 +3156,9 @@ addEventListener("beforeunload", e => {
 });
 
 // ---------- 启动 ----------
+initSections();
 fillLayerSelect($s("impLayer"));
 load();
+loadBgmList();
 buildMapSelector();
 refreshDrafts();

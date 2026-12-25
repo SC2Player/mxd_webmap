@@ -6,10 +6,12 @@ webmap/server.py - 冒险岛地图 Web 编辑器后端
 """
 import json
 import os
+import struct
 import sys
 import threading
 import time
 import re as regex_mod
+import shutil
 import subprocess
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
@@ -21,7 +23,8 @@ import wzimg  # noqa
 
 GMS = r"E:\ZCodeWS\MXD\GMS083"
 EDITABLE_MAP = "100010000"   # 默认地图 (未指定 map 时); 可编辑范围见 is_editable()
-CUSTOM_MAPS_FILE = os.path.join(HERE, "..", "scripts", "custom_maps.txt")   # 自制图清单 = 可编辑白名单 (与 check_map_ready.py --all 同一份)
+CUSTOM_MAPS_FILE = os.path.join(HERE, "scripts", "custom_maps.txt")         # 仓库内置白名单 (clone 即用)
+CUSTOM_MAPS_FILE_EXT = os.path.join(HERE, "..", "scripts", "custom_maps.txt")  # 本机工具链共享白名单 (与 check_map_ready.py --all 同一份)
 CLI_IMG = GMS + r"\client\BeiDou-Client\Data\Map\Map\Map1\100010000.img"
 SRV_XML = GMS + r"\server\gms-server\wz\Map.wz\Map\Map1\100010000.img.xml"
 SRV_XML_ZH = GMS + r"\server\gms-server\wz-zh-CN\Map.wz\Map\Map1\100010000.img.xml"
@@ -43,11 +46,14 @@ def map_srv_xml_zh(mid):
 
 
 def load_editable_maps():
-    """可编辑白名单 = scripts/custom_maps.txt (每行一个编号, # 注释, 与 check_map_ready 同一解析规则)。
+    """可编辑白名单 (每行一个编号, # 注释, 与 check_map_ready 同一解析规则)。
+    本机存在 ../scripts/custom_maps.txt 时优先用它 (与 check_map_ready.py 同源),
+    否则退回仓库内置 scripts/custom_maps.txt, 保证 clone 后可用。
     每次调用重读, 改清单无需重启; 清单缺失/为空时保底 EDITABLE_MAP。"""
+    src = CUSTOM_MAPS_FILE_EXT if os.path.isfile(CUSTOM_MAPS_FILE_EXT) else CUSTOM_MAPS_FILE
     ids = []
     try:
-        with open(CUSTOM_MAPS_FILE, encoding="utf-8-sig") as f:
+        with open(src, encoding="utf-8-sig") as f:
             for line in f:
                 line = line.strip()
                 if line and not line.startswith("#") and line.isdigit():
@@ -74,6 +80,376 @@ IV = "GMS"
 SAVE_LOCK = threading.Lock()
 
 LOCK = threading.Lock()
+MANIFEST_CACHE_LOCK = threading.Lock()
+MANIFEST_CACHE = {"sig": None, "body": None}
+
+
+def _is_client_abort(e):
+    """浏览器刷新/关闭/取消请求造成的连接中断, 属正常现象, 不打印 traceback。"""
+    if isinstance(e, (ConnectionAbortedError, ConnectionResetError, BrokenPipeError)):
+        return True
+    return isinstance(e, OSError) and getattr(e, "winerror", None) in (10053, 10054, 10055)
+
+
+def get_manifests_body():
+    """合并全部 sprites/*/manifest.json; 按文件 mtime/size 签名缓存, 避免每次重复解析 1000+ 文件。"""
+    sig = []
+    for d in sorted(os.listdir(SPRITES)):
+        p = os.path.join(SPRITES, d, "manifest.json")
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        sig.append((d, st.st_mtime_ns, st.st_size))
+    sig = tuple(sig)
+    with MANIFEST_CACHE_LOCK:
+        if MANIFEST_CACHE["sig"] == sig and MANIFEST_CACHE["body"] is not None:
+            return MANIFEST_CACHE["body"]
+        mf = {}
+        for d, _, _ in sig:
+            p = os.path.join(SPRITES, d, "manifest.json")
+            try:
+                with open(p, encoding="utf-8-sig") as f:  # C# 写的带 BOM
+                    mf[d] = json.load(f)
+            except Exception as e:
+                print("manifest err", d, e)
+        body = json.dumps(mf, separators=(",", ":")).encode()
+        MANIFEST_CACHE["sig"] = sig
+        MANIFEST_CACHE["body"] = body
+        return body
+
+# ---------- BGM (Sound/Bgm*.img) ----------
+SOUND_DIR = os.path.join(GMS, "client", "BeiDou-Client", "Data", "Sound")
+# Sound_DX8 envelope 中固定的 GUID 段 (soundHeader 去掉首字节 02, 取 34 字节)
+BGM_HEADER_GUID = bytes.fromhex(
+    "83eb36e44f52ce119f530020af0ba770" "8beb36e44f52ce119f530020af0ba770" "0001")
+BGM_HEADER_TAIL = bytes.fromhex("819f580556c3ce11bf0100aa0055595a")
+BGM_WAV_FORMAT = bytes.fromhex(
+    "550002002256000010270000010000000c000100020000000a0201000000")
+BGM_CUSTOM_IMG = "BgmCustom.img"
+# v83 客户端 Sound_DX8.dll 兼容的 MP3 规格: MPEG-2 Layer III, 22050 Hz, 80 kbps, 立体声, 无 ID3/Xing
+BGM_TARGET_RATE = 22050
+BGM_TARGET_BITRATE = 80
+BGM_TARGET_CHANNELS = 2
+BGM_LOCK = threading.Lock()
+BGM_INDEX = None
+BGM_INDEX_SIG = None
+
+
+def _find_ffmpeg():
+    """定位 ffmpeg (用于把任意 MP3 转码为客户端兼容规格); 可直接在下方常量覆盖。"""
+    known = (r"D:\Tools\ytdlp\ffmpeg.exe",
+             r"C:\Program Files\ImageMagick-7.1.1-Q16-HDRI\ffmpeg.exe")
+    for cand in known:
+        if os.path.isfile(cand):
+            return cand
+    p = shutil.which("ffmpeg")
+    if p:
+        return p
+    import glob as glob_mod
+    for pattern in (r"C:\Program Files\ImageMagick-*\ffmpeg.exe",
+                    r"D:\*\ffmpeg.exe"):
+        hits = sorted(glob_mod.glob(pattern))
+        if hits:
+            return hits[0]
+    return None
+
+
+FFMPEG = _find_ffmpeg()
+
+
+def _bgm_dir_sig():
+    try:
+        return tuple((f, os.path.getmtime(os.path.join(SOUND_DIR, f)), os.path.getsize(os.path.join(SOUND_DIR, f)))
+                     for f in sorted(os.listdir(SOUND_DIR))
+                     if f.lower().startswith("bgm") and f.lower().endswith(".img"))
+    except OSError:
+        return ()
+
+
+def load_bgm_index(force=False):
+    """扫描客户端 Sound/Bgm*.img → {'Bgm03/SnowyVillage': 'Bgm03.img'}，按目录签名缓存。
+    地图 info.bgm 用的正是 '<img 名去后缀>/<sound 节点名>' 格式。"""
+    global BGM_INDEX, BGM_INDEX_SIG
+    sig = _bgm_dir_sig()
+    with BGM_LOCK:
+        if not force and BGM_INDEX is not None and BGM_INDEX_SIG == sig:
+            return BGM_INDEX
+        idx = {}
+        for fname, _, _ in sig:
+            fp = os.path.join(SOUND_DIR, fname)
+            try:
+                root = wzimg.parse_img(open(fp, "rb").read(), IV)
+            except Exception as e:
+                print("bgm parse err", fname, e)
+                continue
+            setname = fname[:-4]
+            for n in root.children:
+                if n.kind == "sound":
+                    idx[setname + "/" + n.name] = fname
+        BGM_INDEX = idx
+        BGM_INDEX_SIG = sig
+        return idx
+
+
+def extract_bgm_mp3(name):
+    """从 Sound/BgmXX.img 的 sound 节点提取裸 MP3 字节 (供浏览器试听)。
+    WZ Sound_DX8 布局: 0x00 + compressedInt(数据长) + compressedInt(毫秒) +
+    header(GUID + wavFormat) + MP3 裸帧。"""
+    idx = load_bgm_index()
+    fname = idx.get(name)
+    if fname is None:
+        raise ValueError("未知 BGM: " + str(name))
+    with BGM_LOCK:
+        root = wzimg.parse_img(open(os.path.join(SOUND_DIR, fname), "rb").read(), IV)
+    node_name = name.split("/", 1)[1]
+    node = next((c for c in root.children if c.name == node_name and c.kind == "sound"), None)
+    if node is None:
+        raise ValueError("曲目不存在: " + name)
+    d = node.png_raw or b""
+    p = 1   # 跳过 0x00
+
+    def cint():
+        nonlocal p
+        b = d[p]
+        p += 1
+        if b == 0x80:
+            v = struct.unpack_from("<i", d, p)[0]
+            p += 4
+            return v
+        return b - 256 if b > 127 else b
+
+    data_len = cint()
+    cint()   # len_ms
+    start = -1
+    if p + 52 <= len(d) and d[p + 1:p + 35] == BGM_HEADER_GUID:
+        wf_len = d[p + 51]
+        cand = p + 52 + wf_len
+        if cand + data_len <= len(d):
+            start = cand
+    if start < 0:
+        # 少数曲目 (如 BgmGL/Amorianchallenge) 用简化 header, 之后直接是 ID3 标签
+        q = d.find(b"ID3", p)
+        if q >= 0 and q + data_len <= len(d):
+            start = q
+    if start < 0:
+        raise ValueError("无法解析音频数据: " + name)
+    return d[start:start + data_len]
+
+
+def _wz_cint(v):
+    if (v + 127) & 0xFFFFFFFF > 254 or v + 127 < 0:
+        return b"\x80" + struct.pack("<i", v)
+    return bytes([v & 0xFF])
+
+
+def _mp3_frame_info(mp3):
+    """从首个 MPEG 帧头解析 (ver, layer, br_kbps, sr_hz, channels)。
+    ver: 3=MPEG-1, 2=MPEG-2, 0=MPEG-2.5; layer: 3=Layer III。失败返回 None。"""
+    q = 0
+    if mp3[:3] == b"ID3" and len(mp3) > 10:
+        q = 10 + (((mp3[6] & 0x7f) << 21) | ((mp3[7] & 0x7f) << 14) |
+                  ((mp3[8] & 0x7f) << 7) | (mp3[9] & 0x7f))
+    br_v1 = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0]
+    br_v2 = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160, 0]
+    sr_v1 = [44100, 48000, 32000, 0]
+    sr_v2 = [22050, 24000, 16000, 0]
+    sr_v25 = [11025, 12000, 8000, 0]
+    for i in range(q, min(len(mp3) - 4, q + 4096)):
+        if mp3[i] == 0xFF and (mp3[i + 1] & 0xE0) == 0xE0:
+            ver = (mp3[i + 1] >> 3) & 3
+            layer_code = (mp3[i + 1] >> 1) & 3
+            if ver == 1 or layer_code != 1:  # 只支持 MPEG-1/2/2.5 Layer III
+                return None
+            br = (br_v1 if ver == 3 else br_v2)[(mp3[i + 2] >> 4) & 0xF]
+            sr = (sr_v1 if ver == 3 else sr_v2 if ver == 2 else sr_v25)[(mp3[i + 2] >> 2) & 3]
+            ch = 1 if ((mp3[i + 3] >> 6) & 3) == 3 else 2
+            if br and sr:
+                return ver, 3, br, sr, ch
+            return None
+    return None
+
+
+def _estimate_mp3_ms(mp3):
+    """按首个 MPEG 帧的码率估算时长(ms); 失败时按 128kbps 估算。"""
+    info = _mp3_frame_info(mp3)
+    return int(len(mp3) * 8 / (info[2] if info else 128))
+
+
+def _build_wav_format(info):
+    """按实际 MP3 帧参数构造 30 字节 MPEGLAYER3WAVEFORMAT (与官方 Bgm*.img 一致)。"""
+    _, _, br, sr, ch = info
+    avg = br * 1000 // 8
+    block_size = (avg * 1152 + sr // 2) // sr
+    return (struct.pack("<HHIIHHH", 0x0055, ch, sr, avg, 1, 0, 12)
+            + struct.pack("<HIHHH", 1, 2, block_size, 1, 0))
+
+
+def build_sound_dx8(mp3):
+    """把裸 MP3 打包成 WZ Sound_DX8 envelope (首字节必须是 0x00，与官方一致)。"""
+    info = _mp3_frame_info(mp3)
+    wav_fmt = _build_wav_format(info) if info else BGM_WAV_FORMAT
+    return (b"\x00" + _wz_cint(len(mp3)) + _wz_cint(_estimate_mp3_ms(mp3))
+            + b"\x02" + BGM_HEADER_GUID + BGM_HEADER_TAIL
+            + bytes([len(wav_fmt)]) + wav_fmt + mp3)
+
+
+def _check_sound_dx8(d):
+    """严格校验 Sound_DX8 envelope 并返回裸 MP3；用于导入后自校验。"""
+    if not d or d[0] != 0:
+        raise ValueError("Sound_DX8 首字节不是 0x00")
+    p = 1
+
+    def cint():
+        nonlocal p
+        if p >= len(d):
+            raise ValueError("Sound_DX8 头被截断")
+        b = d[p]
+        p += 1
+        if b == 0x80:
+            if p + 4 > len(d):
+                raise ValueError("Sound_DX8 长度字段被截断")
+            v = struct.unpack_from("<i", d, p)[0]
+            p += 4
+            return v
+        return b - 256 if b > 127 else b
+
+    data_len = cint()
+    cint()  # len_ms
+    expect = b"\x02" + BGM_HEADER_GUID + BGM_HEADER_TAIL
+    if d[p:p + len(expect)] != expect:
+        raise ValueError("Sound_DX8 GUID 头不匹配")
+    wf_len = d[p + len(expect)]
+    start = p + len(expect) + 1 + wf_len
+    if data_len <= 0 or start + data_len != len(d):
+        raise ValueError("Sound_DX8 数据长度不匹配: %d + %d != %d" % (start, data_len, len(d)))
+    return d[start:start + data_len]
+
+
+def _transcode_bgm_mp3(mp3):
+    """转码为 v83 客户端兼容的 MP3: MPEG-2 Layer III / 22050Hz / 80kbps / 立体声，
+    剥离 ID3 / Xing 标签，使音频帧与 WZ Sound_DX8 内的 WAVEFORMATEX 严格一致。"""
+    if not FFMPEG or not os.path.isfile(FFMPEG):
+        raise ValueError("未找到 ffmpeg，无法转码 MP3；请在 server.py 顶部设置 FFMPEG 路径")
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="bd_bgm_") as td:
+        inp = os.path.join(td, "in.mp3")
+        outp = os.path.join(td, "out.mp3")
+        with open(inp, "wb") as f:
+            f.write(mp3)
+        cmd = [FFMPEG, "-hide_banner", "-loglevel", "error", "-y",
+               "-i", inp, "-vn", "-acodec", "libmp3lame",
+               "-ar", str(BGM_TARGET_RATE), "-ac", str(BGM_TARGET_CHANNELS),
+               "-b:a", "%dk" % BGM_TARGET_BITRATE,
+               "-write_xing", "0", "-id3v2_version", "0", "-map_metadata", "-1",
+               "-f", "mp3", outp]
+        rr = subprocess.run(cmd, capture_output=True, text=True)
+        if rr.returncode != 0 or not os.path.isfile(outp):
+            raise ValueError("MP3 转码失败: " + ((rr.stderr or "").strip()[-300:]
+                                            or ("ffmpeg 退出码 %d" % rr.returncode)))
+        data = open(outp, "rb").read()
+    _check_bgm_mp3(data)
+    info = _mp3_frame_info(data)
+    if not info or info[0] != 2 or info[2] != BGM_TARGET_BITRATE or info[3] != BGM_TARGET_RATE:
+        raise ValueError("转码结果不符合 v83 客户端规格: " + str(info))
+    return data
+
+
+def _bgm_norm(s, limit):
+    return regex_mod.sub(r"[^A-Za-z0-9_-]+", "_", str(s or "")).strip("_")[:limit]
+
+
+def _bgm_track_name(folder, stem):
+    """中文/非 ASCII 曲名统一以当前时间戳命名；纯 ASCII 仍用 <文件夹>_<文件名>。
+    WZ 曲目名只保留安全 ASCII，避免中文被清洗后全部退化成 Track。"""
+    nf = _bgm_norm(folder, 20)
+    ns = _bgm_norm(stem, 30)
+    non_ascii = any(ord(c) > 0x7F for c in str(folder or "") + str(stem or ""))
+    if non_ascii or not (nf or ns):
+        stamp = time.strftime("%Y%m%d_%H%M%S") + "_%03d" % (int(time.time() * 1000) % 1000)
+        ascii_folder = nf if (nf and not any(ord(c) > 0x7F for c in str(folder or ""))) else ""
+        return (ascii_folder + "_" + stamp) if ascii_folder else stamp
+    return "_".join(x for x in (nf, ns) if x) or "Track"
+
+
+def _check_bgm_mp3(mp3):
+    if not mp3 or len(mp3) > 15 * 1024 * 1024:
+        raise ValueError("MP3 为空或超过 15MB")
+    head = mp3[:4096]
+    if not (mp3[:3] == b"ID3" or any(
+            head[i] == 0xFF and (head[i + 1] & 0xE0) == 0xE0 for i in range(len(head) - 1))):
+        raise ValueError("不是有效的 MP3 文件")
+
+
+def import_custom_bgms(items):
+    """批量导入本地 MP3 → Data/Sound/BgmCustom.img (客户端) + Sound.wz XML (服务端)。
+    items: [(相对路径, mp3_bytes), ...]；用首级目录名区分不同文件夹, 同名自动加序号不覆盖。"""
+    if not items:
+        raise ValueError("没有可导入的 MP3")
+    if len(items) > 5000:
+        raise ValueError("单次最多导入 5000 首")
+    if sum(len(m) for _, m in items) > 100 * 1024 * 1024:
+        raise ValueError("单次导入总量不能超过 100MB")
+    for _, mp3 in items:
+        _check_bgm_mp3(mp3)
+    items = [(rel, _transcode_bgm_mp3(mp3)) for rel, mp3 in items]
+    fp = os.path.join(SOUND_DIR, BGM_CUSTOM_IMG)
+    tracks = []
+    with BGM_LOCK:
+        if os.path.isfile(fp):
+            root = wzimg.parse_img(open(fp, "rb").read(), IV)
+            bak = fp + ".importbak"
+            if not os.path.isfile(bak):
+                import shutil
+                shutil.copy2(fp, bak)
+        else:
+            root = wzimg.Node("", "imgroot")
+        existing = {c.name for c in root.children if c.kind == "sound"}
+        for rel, mp3 in items:
+            parts = str(rel or "").replace("\\", "/").split("/")
+            folder = parts[0] if len(parts) > 1 else ""
+            stem = os.path.splitext(parts[-1])[0]
+            base = _bgm_track_name(folder, stem)
+            name = base
+            k = 2
+            while name in existing:
+                name = "%s_%d" % (base, k)
+                k += 1
+            existing.add(name)
+            root.children.append(wzimg.Node(name, "sound", png_raw=build_sound_dx8(mp3)))
+            tracks.append({"bgm": "BgmCustom/" + name, "folder": folder or "(根目录)",
+                           "file": parts[-1], "ms": _estimate_mp3_ms(mp3), "size": len(mp3)})
+        for c in root.children:
+            if c.kind == "sound":
+                _check_sound_dx8(c.png_raw or b"")  # 写入前严格校验 envelope
+        data = wzimg.write_img(root, IV)
+        tmp = fp + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, fp)
+        for c in wzimg.parse_img(open(fp, "rb").read(), IV).children:
+            if c.kind == "sound":
+                _check_sound_dx8(c.png_raw or b"")  # 落盘后自校验
+        xml_el = ET.Element("imgdir", {"name": BGM_CUSTOM_IMG})
+        for c in root.children:
+            if c.kind == "sound":
+                ET.SubElement(xml_el, "sound", {"name": c.name})
+        wzimg._indent(xml_el)
+        for base_dir in (os.path.join(WZ_XML, "Sound.wz"),
+                         os.path.join(WZ_XML, "..", "wz-zh-CN", "Sound.wz")):
+            if os.path.isdir(base_dir):
+                ET.ElementTree(xml_el).write(os.path.join(base_dir, BGM_CUSTOM_IMG + ".xml"),
+                                             encoding="utf-8", xml_declaration=True)
+    idx = load_bgm_index(force=True)
+    return {"ok": True, "tracks": tracks, "bgms": sorted(idx.keys()),
+            "custom": sorted(k for k in idx if k.startswith("BgmCustom/"))}
+
+
+def import_custom_bgm(filename, mp3):
+    r = import_custom_bgms([(filename, mp3)])
+    t = r["tracks"][0]
+    r.update({"bgm": t["bgm"], "replaced": False})
+    return r
 
 
 def xml_frame_delays(rel):
@@ -283,6 +659,34 @@ def apply_section_edits(root, sections_json):
         container.children = new_kids
 
 
+def apply_map_info_edits(root, info_json):
+    """同步地图 info.bgm 到客户端 img (其它 info 字段不动, 兼容旧草稿不含 info 的情况)。
+    写回后 sync_xml_from_img 会以客户端 img 为准同步服务端 wz/ 与 wz-zh-CN/ 两份 XML。"""
+    if not info_json:
+        return
+    bgm = None
+    for c in info_json.get("children", []):
+        if c.get("name") == "bgm":
+            bgm = str(c.get("value") or "")
+            break
+    if bgm is None:
+        return
+    idx = load_bgm_index()
+    if bgm and idx and bgm not in idx:
+        raise ValueError("BGM 曲目不存在: " + bgm)
+    info = root.get("info")
+    if info is None:
+        if bgm:
+            root.children.append(wzimg.Node("info", "sub", children=[wzimg.Node("bgm", "string", bgm)]))
+        return
+    node = info.get("bgm")
+    if node is not None:
+        node.kind = "string"
+        node.value = bgm
+    elif bgm:
+        info.children.append(wzimg.Node("bgm", "string", bgm))
+
+
 def sync_xml_from_img(mid=None):
     """以客户端 img 为准重建服务端 XML (canvas 置空)"""
     path = map_img_path(mid) if mid else CLI_IMG
@@ -341,8 +745,10 @@ def draft_summary(fp):
     for lj in j.get("layers", []):
         objs += len((lj.get("obj") or {}).get("children", []))
         tiles += len((lj.get("tile") or {}).get("children", []))
+    bgm = next((c.get("value", "") for c in ((j.get("info") or {}).get("children") or [])
+                if c.get("name") == "bgm"), "")
     return {"file": name, "map": j.get("map", "?"), "ts": j.get("ts", os.path.getmtime(fp)),
-            "size": os.path.getsize(fp), "note": j.get("note", ""), "objs": objs, "tiles": tiles}
+            "size": os.path.getsize(fp), "note": j.get("note", ""), "objs": objs, "tiles": tiles, "bgm": bgm}
 
 
 def list_drafts():
@@ -497,7 +903,10 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self.send_header("Cache-Control", "public, max-age=" + cache)
         self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.wfile.write(body)
+        except (ConnectionAbortedError, ConnectionResetError, BrokenPipeError):
+            return  # 客户端主动断开, 由 do_GET/do_POST 静默收尾
 
     def do_GET(self):
         u = urlparse(self.path).path
@@ -544,15 +953,7 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(404, "text/plain", ("png missing: " + m[pick]["png"]).encode()); return
                 self._send(200, "image/png", open(fp, "rb").read(), cache="3600")
             elif u == "/api/manifests.json":
-                mf = {}
-                for d in os.listdir(SPRITES):
-                    mfp = os.path.join(SPRITES, d, "manifest.json")
-                    if os.path.isfile(mfp):
-                        try:
-                            mf[d] = json.loads(open(mfp, encoding="utf-8-sig").read())  # C# 写的带 BOM
-                        except Exception as e:
-                            print("manifest err", d, e)
-                self._send(200, "application/json", json.dumps(mf).encode())
+                self._send(200, "application/json", get_manifests_body())
             elif u == "/api/objects":
                 qs = parse_qs(urlparse(self.path).query)
                 d = qs.get("dir", ["Obj"])[0]
@@ -604,6 +1005,45 @@ class Handler(BaseHTTPRequestHandler):
                 j["map"] = mid
                 j["editable"] = is_editable(mid)
                 self._send(200, "application/json", json.dumps(j).encode())
+            elif u == "/api/bgms":
+                idx = load_bgm_index()
+                self._send(200, "application/json", json.dumps({
+                    "bgms": sorted(idx.keys()),
+                    "custom": sorted(k for k in idx if k.startswith("BgmCustom/"))}).encode())
+            elif u == "/api/bgm/audio":
+                qs = parse_qs(urlparse(self.path).query)
+                name = qs.get("name", [""])[0]
+                if not regex_mod.match(r"^[A-Za-z0-9_\-]+/[A-Za-z0-9_\-]+$", name):
+                    self._send(400, "text/plain", b"bad bgm name"); return
+                try:
+                    mp3 = extract_bgm_mp3(name)
+                except Exception as e:
+                    self._send(404, "text/plain", str(e).encode()); return
+                total = len(mp3)
+                rng = self.headers.get("Range")
+                if rng:
+                    mm = regex_mod.match(r"bytes=(\d*)-(\d*)", rng)
+                    if mm:
+                        s = int(mm.group(1) or 0)
+                        e = min(total - 1, int(mm.group(2)) if mm.group(2) else total - 1)
+                        if 0 <= s <= e < total:
+                            chunk = mp3[s:e + 1]
+                            self.send_response(206)
+                            self.send_header("Content-Type", "audio/mpeg")
+                            self.send_header("Content-Length", str(len(chunk)))
+                            self.send_header("Content-Range", "bytes %d-%d/%d" % (s, e, total))
+                            self.send_header("Accept-Ranges", "bytes")
+                            self.send_header("Cache-Control", "public, max-age=3600")
+                            self.end_headers()
+                            self.wfile.write(chunk)
+                            return
+                self.send_response(200)
+                self.send_header("Content-Type", "audio/mpeg")
+                self.send_header("Content-Length", str(total))
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Cache-Control", "public, max-age=3600")
+                self.end_headers()
+                self.wfile.write(mp3)
             elif u == "/api/client_res":
                 # 客户端实际分辨率 (config.ini [general] width/height): 游戏视野预览默认对齐它
                 w, h = 1280, 720
@@ -633,16 +1073,36 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(404, "text/plain", b"not found")
         except Exception as e:
+            if _is_client_abort(e):
+                return
             import traceback
             traceback.print_exc()
-            self._send(500, "text/plain", str(e).encode())
+            try:
+                self._send(500, "text/plain", str(e).encode())
+            except Exception:
+                pass
 
     def do_POST(self):
         u = urlparse(self.path).path
         try:
             ln = int(self.headers.get("Content-Length", 0))
             body = json.loads(self.rfile.read(ln))
-            if u == "/api/custom/upload":
+            if u == "/api/bgm/import":
+                import base64 as b64mod
+                try:
+                    if isinstance(body.get("files"), list):
+                        items = [(str(it.get("path") or it.get("filename") or ""),
+                                  b64mod.b64decode(it.get("data", ""), validate=True))
+                                 for it in body["files"]]
+                    else:
+                        items = [(str(body.get("filename", "")),
+                                  b64mod.b64decode(body.get("data", ""), validate=True))]
+                    r = import_custom_bgms(items)
+                except Exception as e:
+                    self._send(400, "application/json", json.dumps(
+                        {"ok": False, "error": str(e) or "MP3 数据无效"}, ensure_ascii=False).encode()); return
+                self._send(200, "application/json", json.dumps(r, ensure_ascii=False).encode())
+            elif u == "/api/custom/upload":
                 import base64 as b64mod
                 import tempfile
                 category = str(body.get("category", "art")).strip()
@@ -685,7 +1145,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not regex_mod.match(r"^\d{9}$", mid):
                     self._send(400, "application/json", json.dumps({"ok": False, "error": "非法地图 id"}).encode()); return
                 payload = {"map": mid, "ts": time.time(), "note": str(body.get("note", ""))[:200],
-                           "layers": body.get("layers", []), "sections": body.get("sections", {})}
+                           "layers": body.get("layers", []), "sections": body.get("sections", {}),
+                           "info": body.get("info")}
                 os.makedirs(DRAFT_DIR, exist_ok=True)
                 name = "%s_%s.json" % (mid, time.strftime("%Y%m%d_%H%M%S"))
                 k = 2
@@ -716,6 +1177,7 @@ class Handler(BaseHTTPRequestHandler):
                     root = wzimg.parse_img(open(cli_img, "rb").read(), IV)
                     apply_layer_edits(root, layers)
                     apply_section_edits(root, body.get("sections", {}))
+                    apply_map_info_edits(root, body.get("info"))
                     data = wzimg.write_img(root, IV)
                     open(cli_img, "wb").write(data)
                     wzimg.parse_img(open(cli_img, "rb").read(), IV)  # 自校验
@@ -737,6 +1199,7 @@ class Handler(BaseHTTPRequestHandler):
                     root = wzimg.parse_img(open(cli_img, "rb").read(), IV)
                     apply_layer_edits(root, body.get("layers", []))
                     apply_section_edits(root, body.get("sections", {}))
+                    apply_map_info_edits(root, body.get("info"))
                     data = wzimg.write_img(root, IV)
                     open(cli_img, "wb").write(data)
                     wzimg.parse_img(open(cli_img, "rb").read(), IV)  # 自校验
@@ -776,9 +1239,14 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._send(404, "text/plain", b"not found")
         except Exception as e:
+            if _is_client_abort(e):
+                return
             import traceback
             traceback.print_exc()
-            self._send(500, "text/plain", (str(e) + "\n" + traceback.format_exc()).encode())
+            try:
+                self._send(500, "text/plain", (str(e) + "\n" + traceback.format_exc()).encode())
+            except Exception:
+                pass
 
 
 if __name__ == "__main__":

@@ -22,6 +22,14 @@
   button.red { background:#b43d3d; } button.gray { background:#4a5262; } button.green { background:#2c6e49; }
   button.on { background:#2c6e49; } button.off { background:#4a5262; }
   .sect { border-top:1px solid #3a4152; margin-top:10px; padding-top:4px; }
+  .sect-h { display:flex; align-items:center; gap:6px; cursor:pointer; user-select:none; padding:3px 2px; border-radius:4px; }
+  .sect-h:hover { background:#2a2f3b; }
+  .sect-h .ar { color:#8fd0ff; font-size:11px; width:12px; text-align:center; flex-shrink:0; }
+  .sect-h h3 { margin:0; flex:0 1 auto; min-width:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .sect-h .sect-info { margin-left:auto; padding-left:8px; color:#ffd76e; font-size:11px;
+                       flex:0 1 auto; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+  .sect.collapsed .sect-h h3 .hint { display:none; }
+  .sect.collapsed .sect-b { display:none; }
   #toolRow { display:flex; flex-wrap:wrap; gap:4px; align-items:center; }
   .hint { color:#8a93a3; font-size:11px; }
   /* 图层列表 */
@@ -61,8 +69,25 @@
   #panelToggle { position:fixed; top:50%; right:320px; width:18px; height:60px; margin-top:-30px; background:#3a4152;
                  color:#cfd3dc; border:0; border-radius:6px 0 0 6px; cursor:pointer; z-index:11; font-size:13px; }
   #panelToggle:hover { background:#4a5262; }
+  body.pv-collapsed #left { right:0; }
   body.pv-collapsed #panel { display:none; }
   body.pv-collapsed #panelToggle { right:0; border-radius:6px; }
+  /* BGM 曲目下拉 (分组 + 滚动增量加载) */
+  .picker { position:relative; flex:1; min-width:0; }
+  .pick-btn { background:#1a1d24; color:#e6e9ef; border:1px solid #3a4152; border-radius:3px;
+              padding:3px 6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:pointer; }
+  .pick-btn:hover { border-color:#5a89c5; }
+  .bgm-drop { display:none; position:absolute; left:0; right:0; top:100%; margin-top:2px; z-index:30;
+              background:#1a1d24; border:1px solid #4a5568; border-radius:4px; box-shadow:0 6px 20px rgba(0,0,0,.5); }
+  .picker.open .bgm-drop { display:block; }
+  .bgm-list { max-height:260px; overflow-y:auto; }
+  .bgm-gh { padding:3px 8px; color:#8fd0ff; font-size:11px; background:#232835; position:sticky; top:0; z-index:1; }
+  .bgm-sep { padding:3px 8px; color:#8a93a3; font-size:10px; text-align:center;
+             border-top:1px solid #3a4152; border-bottom:1px solid #3a4152; background:#2b3140; }
+  .bgm-it { padding:3px 8px; cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; font-size:12px; }
+  .bgm-it:hover { background:#31435e; }
+  .bgm-it.on { background:#2c6e49; color:#fff; }
+  .bgm-more { padding:3px 8px; text-align:center; border-top:1px solid #3a4152; }
   #toast { position:fixed; bottom:12px; left:50%; transform:translateX(-50%); background:#2c6e49; padding:6px 14px; border-radius:6px; display:none; z-index:10; }
   /* 草稿箱 */
   #draftList { max-height:160px; overflow:auto; background:#1a1d24; border-radius:4px; padding:4px; }
@@ -108,7 +133,34 @@
     <span class="hint" style="margin-left:4px">动画<input type="range" id="speedRange" min="0" max="4" step="0.1" value="1" style="width:52px;vertical-align:middle"><span id="speedVal">1.0x</span></span>
   </div>
 
-  <div class="sect">
+  <div class="sect" data-sect="bgm">
+    <h3>地图 BGM <span class="hint">(info.bgm · 随草稿/导入双端生效)</span></h3>
+    <div class="row">
+      <label>当前</label><span id="bgmCur" class="hint" style="flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis">加载中...</span>
+    </div>
+    <div class="row">
+      <input id="bgmSearch" placeholder="搜索曲目 (如 Snowy / BgmCN)..." style="flex:1;min-width:0">
+      <button id="bgmPlay" class="gray" title="试听下拉中选中的曲目">▶ 试听</button>
+    </div>
+    <div class="row">
+      <div id="bgmPicker" class="picker">
+        <div id="bgmPickBtn" class="pick-btn" tabindex="0" title="点击展开曲目列表">加载中...</div>
+        <div id="bgmDrop" class="bgm-drop">
+          <div id="bgmList" class="bgm-list"></div>
+          <div id="bgmMore" class="bgm-more hint"></div>
+        </div>
+      </div>
+      <button id="bgmApply" class="green">应用</button>
+    </div>
+    <div class="row">
+      <button id="bgmImportDir" class="green" style="flex:1" title="选择文件夹列出其中的 MP3（不立即导入，点应用时才导入所选曲目）">📂 选择文件夹（列出 BGM）</button>
+      <input id="bgmDir" type="file" webkitdirectory directory multiple style="display:none">
+    </div>
+    <div class="hint" id="bgmImpStatus">仅列出文件夹内 MP3，不改动游戏；点「应用」时才转码导入所选那一首（中文名以时间戳命名），再存草稿并导入双端生效。</div>
+    <div class="hint" id="bgmHint">♪ 试听仅本机播放，不改动游戏；应用后 Ctrl+S 存草稿，再点「导入双端」生效</div>
+  </div>
+
+  <div class="sect" data-sect="drafts">
     <h3>草稿箱 <span class="hint">(先存草稿 · 确认后再导入双端)</span></h3>
     <div class="row">
       <input id="draftNote" placeholder="备注 (可选, 如: 缩放调整第2版)" style="flex:1">
@@ -117,19 +169,19 @@
     <div id="draftList" class="hint">载入中...</div>
   </div>
 
-  <div class="sect">
+  <div class="sect" data-sect="layers">
     <h3>图层 <span class="hint">(点行=激活编辑层 · 👁=显示/隐藏)</span></h3>
     <div id="layerList"></div>
     <div class="hint" id="layerHint">拾取/框选/放置只作用于激活层, 渲染顺序固定: 背景→地板→贴图→前景→生命→传送门→辅助线</div>
   </div>
 
-  <div class="sect">
+  <div class="sect" data-sect="tools">
     <h3>工具</h3>
     <div id="toolRow"></div>
     <div class="hint">左键=选择/拖拽 · 空白拖=框选(限激活层) · 空格/中键拖=平移 · 滚轮=缩放 · DEL=删除 · Ctrl+C/V=复制/粘贴 · Ctrl+X=剪切 · Ctrl+Z/Y=撤销/重做 · ESC=取消 · 右键=层级菜单(置顶/置底/上移/下移) · 放置中右键=取消</div>
   </div>
 
-  <div class="sect">
+  <div class="sect" data-sect="selected">
     <h3>选中元素</h3>
     <div id="selWrap" class="card">
       <canvas id="selPrev" width="76" height="76" style="display:none"></canvas>
@@ -138,7 +190,7 @@
     <button id="btnDel" class="red" disabled style="width:100%">删除选中 (DEL)</button>
   </div>
 
-  <div class="sect">
+  <div class="sect" data-sect="assets">
     <h3 id="assetTitle">素材</h3>
     <input id="assetSearch" placeholder="关键词搜索 (名字/编号)..." style="display:none">
     <div id="assetHead"></div>
@@ -146,7 +198,7 @@
     <div id="assetHint" class="hint"></div>
   </div>
 
-  <div class="sect">
+  <div class="sect" data-sect="import">
     <h3>导入素材 <span class="hint">(PNG → acc1/custom/分类)</span></h3>
     <div class="row"><label>分类</label><input id="impCat" type="text" value="art" style="flex:1"></div>
     <div class="row"><label>放置到层</label><select id="impLayer" style="flex:1"></select></div>
@@ -162,6 +214,6 @@
 <button id="panelToggle" title="收起侧边栏">»</button>
 <div id="ctxMenu"></div>
 <div id="toast"></div>
-<script src="webmap.js?v=68"></script>
+<script src="webmap.js?v=70"></script>
 </body>
 </html>

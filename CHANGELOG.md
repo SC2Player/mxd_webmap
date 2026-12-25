@@ -6,6 +6,59 @@
 
 > 早期详细开发日志迁移自原 README，根因分析与字段规则等技术细节完整保留。
 
+## [2026-12-25]
+
+### 修复
+
+- **`/api/manifests.json` 客户端中断刷屏 `ConnectionAbortedError [WinError 10053]`**：页面刷新/关闭时浏览器会中止
+  正在传输的 4.3MB 清单响应，服务端随后又对已关闭连接写 500 造成二次 traceback。新增 `_is_client_abort()`
+  识别连接中断并静默收尾；合并清单改为按 `manifest.json` 的 `mtime_ns/size` 签名缓存（冷启约 0.39s、命中约 0.08s，
+  导出新素材后自动失效），并用紧凑 JSON 减小响应体。
+
+### 修复
+
+- **导入自定义 BGM 在客户端无声**：根因有三处，一并修复：
+  - `build_sound_dx8()` 把 `Sound_DX8` envelope 首字节误写成 `0x02`（官方 179 首及 MapleLib 均为 `0x00`），客户端解析 sound 节点时直接判非法；改为 `0x00`，并在导入前后新增 `_check_sound_dx8()` 严格校验首字节、GUID 头与长度字段（此前 `extract_bgm_mp3()` 跳过首字节，导致自校验和试听都掩盖了该问题）。
+  - 固定写死的 WAVEFORMATEX（22050Hz/80kbps）与实际上传 MP3 常为 44100Hz/VBR/带 ID3v2 标签不匹配，`Sound_DX8.dll` 解码失败；导入时经 ffmpeg 转码为 MPEG-2 Layer III / 22050Hz / 80kbps / 立体声并剥离 ID3·Xing 标签，再按实际帧头动态生成 WAVEFORMATEX，与官方 `Bgm*.img` 一致。
+  - `_bgm_norm()` 会把中文路径/文件名全部清洗成空，曲目名退化为 `BgmCustom/Track`；含非 ASCII 字符时改用当前时间戳（毫秒）命名，纯 ASCII 仍保留 `<文件夹>_<文件名>`。
+  - 前端成功提示明确「应用」仅改内存，需 `Ctrl+S` 存草稿 + `🚀 导入双端` 才写入地图（脚本 `?v=70`）。
+
+### 变更
+
+- **BGM 曲目下拉改为自定义可滚动列表，去掉 100 首上限**：原生 `<select>` 替换为 `#bgmPicker` 下拉面板，
+  按「原有 BGM / 分割线 / 导入文件夹 BGM」渲染，初始显示 150 条、滚到底自动追加 150 条，保留滚动位置；
+  搜索实时过滤并保留分组。选文件夹不再限制数量或总大小，单首 15MB 校验延后到点「应用」时；后端批量上限放宽至 5000。
+
+- **右侧菜单可伸缩 + BGM 默认折叠行**：
+  - 每个菜单点击标题即可展开/收起，折叠状态按 `bd_sect_<key>` 持久化到 localStorage；
+    「地图 BGM」默认折叠为一行，行右侧实时显示当前地图 `info.bgm` 名称（载入/应用/撤销同步更新）。
+  - 「地图 BGM」展开区新增「📂 选择文件夹（列出 BGM）」：**选文件夹只列出 MP3 候选、不写盘**，试听用本地
+    blob URL；只有点「应用」时才把选中的那一首经 `POST /api/bgm/import` 打包为 WZ `Sound_DX8` 写入
+    `Data/Sound/BgmCustom.img`（首次自动备份 `.importbak`）并同步 `wz/Sound.wz/BgmCustom.img.xml`，同时写入
+    地图 `info.bgm`。曲目名 `BgmCustom/<文件夹>_<文件名>`，同名自动加 `_2` 不覆盖；会话内记录已导入映射，
+    重复应用同一首不会重复导入；`/api/bgms` 返回 `custom` 列表。
+  - 曲目下拉框改为两段分组：原有 BGM 在前、文件夹候选/已导入曲目在后，中间用禁用 option 作分割线，
+    候选曲目带 `★ (待导入)` 前缀，可手动选择任一首进行试听与应用；搜索过滤同样保留分组。
+  - `wzimg.py` 的 `Writer` 补齐 `sound` 节点写入（`0x09` + `Sound_DX8` 扩展头 + envelope），使客户端 BGM img 可完整写回。
+
+### 修复
+
+- **修复右侧栏收起后原位置残留黑边**：`#left` 容器固定 `right:320px`，收起侧栏时只隐藏 `#panel` 并加宽 canvas，
+  容器仍裁掉右侧 320px 露出 body 背景。新增 `body.pv-collapsed #left { right:0; }`，并让 `syncCanvasSize()`
+  直接按 `#left` 实际宽度同步画布（收起/展开/窗口缩放统一调用）。
+
+### 新增
+
+- **地图 BGM 修改与试听**（脚本 `?v=69`）：
+  - 右侧新增「地图 BGM」面板，显示当前 `info.bgm`（如 `BgmCN/Yuyuan`）；支持按关键词搜索、
+    下拉选择客户端 `Data/Sound/Bgm*.img` 的全部 179 首曲目，点「▶ 试听」由后端从 WZ `Sound_DX8`
+    节点提取裸 MP3 供本机播放（支持 HTTP `Range`，仅本机试听不改动游戏）。
+  - 点「应用」把所选曲目写入地图 `info` 的 `bgm` 字符串字段，走既有字段历史，支持 Ctrl+Z/Y；
+    `collectBody()` 带上 `info`，草稿保存/载入与列表摘要均包含 BGM；导入双端/单端保存时
+    `apply_map_info_edits()` 校验曲目存在后写回客户端 img，再由 `sync_xml_from_img()` 同步服务端
+    `wz/` 与 `wz-zh-CN/` 两份 XML。只读地图禁用修改但保留试听。
+  - 后端新增 `/api/bgms`（按 Sound 目录签名缓存曲目索引）与 `/api/bgm/audio?name=...`。
+
 ## [2026-12-22]
 
 ### 修复
