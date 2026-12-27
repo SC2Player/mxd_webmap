@@ -63,14 +63,15 @@
   // ------------------------------------------------------------------ 小地图
 
   function w2m(x, y) {
-    const mm = S.mini, c = mm.canvas;
+    const mm = S.mini;
     const s = mm.scale || 1 / (1 << (mm.mag || 4));
-    return [(x - mm.centerX) * s + c.w / 2, (y - mm.centerY) * s + c.h / 2];
+    // v83 客户端约定: 画布左上角世界坐标 = (-centerX, -centerY), 黄点 = (世界坐标 + centerX/centerY) / 2^mag
+    return [(x + mm.centerX) * s, (y + mm.centerY) * s];
   }
   function m2w(mx, my) {
-    const mm = S.mini, c = mm.canvas;
+    const mm = S.mini;
     const s = mm.scale || 1 / (1 << (mm.mag || 4));
-    return [(mx - c.w / 2) / s + mm.centerX, (my - c.h / 2) / s + mm.centerY];
+    return [mx / s - mm.centerX, my / s - mm.centerY];
   }
   function walkFh(cb) {
     const fh = S.mapData && S.mapData.sections && S.mapData.sections.foothold;
@@ -241,7 +242,10 @@
     S.mini = mm; S.mapData = md;
     if (!mm.canvas) { toast("该地图没有 miniMap/canvas 节点"); return; }
     S.miniImg = await loadImage(mm.canvas.url);
-    S.player = { x: mm.centerX || 0, y: mm.centerY || 0 };
+    // 默认落在画布中心对应的世界坐标 (画布左上角世界 = (-centerX, -centerY)); 有出生传送门时下方覆盖
+    const mmSpan = mm.mag !== undefined ? (1 << mm.mag) : 16;
+    S.player = { x: -(mm.centerX || 0) + (mm.canvas.w * mmSpan) / 2,
+                 y: -(mm.centerY || 0) + (mm.canvas.h * mmSpan) / 2 };
     // 优先把玩家定位到第一个出生传送门
     const ps = md.sections && md.sections.portal;
     if (ps) for (const n of ps.children || []) {

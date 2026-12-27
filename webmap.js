@@ -2735,9 +2735,14 @@ async function delDraft(file) {
     toast("草稿已删除");
   } catch (e) { toast("删除失败: " + (e.message || e)); }
 }
-// ---------- 小地图自动生成: 整图场景渲染 → 1/2^mag 缩略 → 叠加立足点/绳梯/传送门 → 写入游戏 ----------
-// 一键完成, 进游戏即可看到 (无需二次绘制)。绿点位置取决于 miniMap 的 width/height/centerX/centerY/mag,
-// 这里按当前地图实际范围重算, 所以玩家位置始终正确。
+// ---------- 小地图自动生成: 整图场景渲染 → 1/2^mag 缩略 → 写入游戏 ----------
+// 一键完成, 进游戏即可看到 (无需二次绘制)。
+// v83 客户端小地图坐标约定 (HaCreator/MapleNecrocer/Odyssey 与官方原始数据三方核对):
+//   miniMap.centerX/centerY = 画布左上角世界坐标取负 (HaCreator SaveMiniMap: centerX = -MinimapPosition.X),
+//   客户端黄点公式 dot = (人物世界坐标 + centerX/centerY) / 2^mag (y 同理)。
+//   本工具画布内容按 VR (VR.left..VR.right) 渲染 → centerX = -VR.left, centerY = -VR.top。
+//   (旧版误把 centerX 写成"世界中心" VR.left+W/2, 会让黄点跑到右下角 — 已废弃)
+// 画面只保留 地板 + 贴图 + NPC (stand 第一帧); 人物黄点由客户端自己绘制。
 function mmSpriteKeys() {
   const keys = new Set();
   const addSet = kind => {
@@ -2761,6 +2766,25 @@ async function waitImages(keys, timeoutMs) {
   }
   return false;
 }
+// 小地图专用: 只画 NPC stand 第一帧 (不带怪物/标注; 落点同客户端, 以 cy 脚底为准)
+function drawRegenNpcs() {
+  const life = MAP.sections && MAP.sections.life;
+  if (!life) return;
+  for (const e of life.children) {
+    const f = fields(e);
+    if (f.x === undefined || String(f.type) !== "n") continue;
+    if (String(f.hide) === "1") continue;
+    const footY = (f.cy !== undefined && f.cy !== null && f.cy !== "") ? +f.cy : +f.y;
+    const kind = "Npc_" + f.id;
+    const rec = spriteFor(kind, f.id + "/stand") || spriteFor(kind, String(f.id));
+    if (!rec) continue;
+    const im = IMG[kind + "/" + rec.png.replace(".png", "")];
+    if (!drawable(im)) continue;
+    const ox = rec.origin ? rec.origin[0] : 0, oy = rec.origin ? rec.origin[1] : 0;
+    const [sx, sy] = W2SC(f.x - ox, footY - oy);
+    ctx.drawImage(im, sx, sy, im.naturalWidth, im.naturalHeight);
+  }
+}
 async function regenMinimap() {
   if (!MAP) { toast("请先载入地图"); return; }
   // 0. 画布目标宽度 (可选): mag 是 2 的整数次幂, 只能逼近目标
@@ -2772,67 +2796,41 @@ async function regenMinimap() {
   const mag = Math.max(0, Math.min(7, Math.round(Math.log2(W / target) || 0)));
   const s = 1 / (1 << mag);
   const cw = Math.max(1, Math.ceil(W * s)), ch = Math.max(1, Math.ceil(H * s));
-  // 中心点 = 世界矩形中心 (与官方数据一致: 100010000→2738/357, 100020130→1000/357 均为 VR.left+W/2)
-  // 客户端绿点公式 mx = (wx-centerX)*s + cw/2, 画布覆盖 [centerX-cw*2^mag/2, centerX+cw*2^mag/2]
-  const centerX = Math.round(VR.left + W / 2), centerY = Math.round(VR.top + H / 2);
+  // 中心点 = 画布左上角世界坐标取负: canvas 图像从 VR.left/VR.top 渲染, 客户端公式
+  // mx = (wx + centerX) / 2^mag → 画布左上角对应世界 (-centerX, -centerY) = (VR.left, VR.top)
+  const centerX = -Math.round(VR.left), centerY = -Math.round(VR.top);
   // 2. 预载全部需要的精灵集
   setStatus("生成小地图: 准备素材...");
   const keys = [...new Set(mmSpriteKeys())];
   for (const k of keys) ensureSpriteSetLoaded(k.split("/")[0]);
   const ready = await waitImages(keys, 6000);
-  // 3. 离屏整图渲染 (背景走游戏视野通道: 虚拟视口=整张地图; 面积上限 3000 万像素防超大图爆内存)
+  // 3. 离屏整图渲染 (透明底, 只画 地板+贴图+NPC; 面积上限 3000 万像素防超大图爆内存)
   setStatus("生成小地图: 渲染整图场景...");
   const rz = Math.min(1, Math.sqrt(30e6 / (W * H)));
   const scene = document.createElement("canvas");
   scene.width = Math.max(1, Math.round(W * rz)); scene.height = Math.max(1, Math.round(H * rz));
   const g = scene.getContext("2d");
-  const gr = g.createLinearGradient(0, 0, 0, scene.height);
-  gr.addColorStop(0, "#7cc0f0"); gr.addColorStop(1, "#bfe3ff");
-  g.fillStyle = gr; g.fillRect(0, 0, scene.width, scene.height);
-  const saved = { ctx, cv, RCAM, PV, DRAWS };
+  const saved = { ctx, cv, RCAM, PV, DRAWS, objFilter: objLayerFilter };
   try {
     ctx = g; cv = scene;
     PV = { w: W, h: H, scale: 1 };
     RCAM = { x: VR.left, y: VR.top, z: 1, rec: false };
+    objLayerFilter = [];   // 贴图层筛选不带入小地图 — 一律全画
     g.save(); g.scale(rz, rz);
-    drawBacks(0); drawMapObjects(false); drawBacks(1);
+    drawMapObjects(false);   // 地板 + 贴图 (背景/前景不画)
+    drawRegenNpcs();         // NPC
     g.restore();
   } finally {
     ctx = saved.ctx; cv = saved.cv; RCAM = saved.RCAM; PV = saved.PV; DRAWS = saved.DRAWS;
+    objLayerFilter = saved.objFilter;
     draw();
   }
-  // 4. 缩略到 1/2^mag + 叠加立足点(黄)/绳梯(紫)/传送门(红) — 配色与客户端小地图一致
+  // 4. 缩略到 1/2^mag — 只保留 地板/贴图/NPC, 不再叠加立足点/绳梯/传送门 (人物黄点由客户端自绘)
   const mini = document.createElement("canvas");
   mini.width = cw; mini.height = ch;
   const mg = mini.getContext("2d");
   mg.imageSmoothingEnabled = true; mg.imageSmoothingQuality = "high";
   mg.drawImage(scene, 0, 0, cw, ch);
-  const w2m = (x, y) => [(x - centerX) * s + cw / 2, (y - centerY) * s + ch / 2];
-  mg.lineWidth = 1; mg.lineCap = "round";
-  mg.strokeStyle = "#ffff99";
-  walkFhNodes((node, list, f) => {
-    if (f.x1 === undefined) return;
-    const [ax, ay] = w2m(f.x1, f.y1), [bx, by] = w2m(f.x2, f.y2);
-    mg.beginPath(); mg.moveTo(ax + .5, ay + .5); mg.lineTo(bx + .5, by + .5); mg.stroke();
-  });
-  const lr = MAP.sections && MAP.sections.ladderRope;
-  if (lr) {
-    mg.strokeStyle = "#bb77dd";
-    for (const n of lr.children || []) {
-      const f = fields(n);
-      if (f.x === undefined || f.y1 === undefined) continue;
-      const [x, y1] = w2m(+f.x, +f.y1), [, y2] = w2m(+f.x, +f.y2);
-      mg.beginPath(); mg.moveTo(x + .5, y1 + .5); mg.lineTo(x + .5, y2 + .5); mg.stroke();
-    }
-  }
-  const ps = MAP.sections && MAP.sections.portal;
-  if (ps) for (const n of ps.children || []) {
-    const f = fields(n);
-    if (f.x === undefined || f.y === undefined) continue;
-    const [x, y] = w2m(+f.x, +f.y);
-    mg.fillStyle = String(f.pt) === "0" ? "#ff4444" : "#ff9955";
-    mg.beginPath(); mg.arc(x + .5, y + .5, String(f.pt) === "0" ? 1.8 : 1.2, 0, Math.PI * 2); mg.fill();
-  }
   // 5. 写入游戏 (后端: wzimg 更新 miniMap 整数 → wzcli addcanvas 替换画布 → 同步服务端 XML)
   setStatus("生成小地图: 写入游戏文件...");
   const r = await fetch("/api/minimap/regen", {

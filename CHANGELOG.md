@@ -10,6 +10,15 @@
 
 ### 修复
 
+- **游戏内小地图玩家黄点定位错误（人物在地图中间、黄点跑到右下角）**（`webmap.js` + `maps.js` + `tools/fix_minimap_center.py`）：
+  - **根因**：v83 客户端小地图坐标约定是 `miniMap.centerX/centerY` = **画布左上角世界坐标取负**（HaCreator `SaveMiniMap` 写 `centerX = -MinimapPosition.X`；MapleNecrocer/Odyssey 的黄点公式均为 `(人物世界坐标 + centerX/centerY) / 2^mag`；用官方原始数据 670000200（centerX=438/centerY=-928，画布恰好覆盖其真实内容区）与 100000000.img.orig 核对吻合）。旧版 `regenMinimap` 误把 centerX/centerY 当"世界中心"写入（`VR.left+W/2` / `VR.top+H/2`），客户端按 `+centerX` 公式换算后黄点整体右移 `2*centerX/2^mag` —— 100020130（centerX=1000、mag=3）人物站地图中央时黄点正好落在 (250,82)＝画布右下角。
+  - **修复**：`regenMinimap` 改写 `centerX = -VR.left`、`centerY = -VR.top`（画布内容仍按 VR 渲染，两端一致）。
+  - **存量数据迁移**：新增一次性脚本 `tools/fix_minimap_center.py` —— 按「width/height = VR 尺寸 且 centerX/centerY = VR 中心」指纹识别旧公式写入的 miniMap，改回取负值；客户端 img（先备份 `.mmfixbak`）+ 服务端 `wz/`、`wz-zh-CN/` 两份 XML 同步。共修复 15 张（100010000 与 100020130~143，centerY 357→46），670000200（无 VR、官方原始数据）自动跳过未动。wzcli verify 深度解析 OK。
+  - **maps.js 地图画布查看器同步修正**：`w2m/m2w` 改为 `(世界坐标 + centerX/centerY) × 1/2^mag`（旧公式 `(x-centerX)*s + canvas/2` 对官方原始数据同样错位），玩家默认位置改为画布中心对应世界坐标。
+  - 验证：100020130 修正后人物站世界 (1000,300) → 黄点 (125,43) = 250×101 画布正中；游戏内重新进图生效。
+
+- **小地图画面按需求精简**（`webmap.js`）：生成的 miniMap/canvas 只保留 **地板 + 贴图 + NPC（stand 第一帧）** —— 不再渲染背景/前景（原 `drawBacks(0)/(1)`）、不再叠加立足点(黄)/绳梯(紫)/传送门(红)覆盖层；NPC 用 life 条目 `cy` 脚底落点（与客户端一致）、跳过 `hide=1`；贴图层筛选 (`objLayerFilter`) 不再带入小地图（一律全画）。画布底色改透明（原天空渐变底一并去掉）。人物黄点由客户端自绘，不入图。工具栏按钮提示文案同步更新。
+
 - **大地图导入客户端墓碑删除留下 id 空洞 → 游戏内大地图跳转/右键回上级异常**（`server.py`）：merge 模式按墓碑名直接删除客户端 img 的 MapList/MapLink 子节点，导致 id 不连续（实测 WorldMap.img MapList 剩 0~23、34、35 缺 24~33；MapLink 剩 0~10、14、15 缺 11~13）。v83 客户端按序号遍历 MapList/MapLink，官方 WZ 恒为连续 0..N-1，id 空洞使遍历中断 —— 表现为打开/右键切换到上级 WorldMap 时底图（BaseImg 先解析）能显示，但点位/跳转（Link Map）全错。**修复**：merge 模式 MapList/MapLink 改为统一「重建 + 连续重编号」——JSON 覆盖层 id 仅作逻辑标识，写客户端时按 JSON id 升序压缩为连续 0..N-1（官方 type/path canvas 等字段按旧节点保留，位图尺寸未变的跳转仍跳过重编码；客户端有而 JSON 未列出的非墓碑节点原样保留追加尾部）。重新导入 WorldMap 后实测：MapList 0~25、MapLink 0~12 全连续，内容对位正确（701/702 → spot24/25、木牌 → link11、东方神州 → link12），wzcli verify 深度解析 OK，官方 0~10 linkImg 与全部 path 逐像素 0 差异（底图差异仅为美术改动本身）。8085 服务已重启。需重启游戏客户端生效。
 
 ### 新增
