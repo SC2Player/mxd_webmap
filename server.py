@@ -748,12 +748,41 @@ def worldmap_names():
 # ---------------------------------------------------------------- 自定义大地图 (编辑模式)
 
 WORLDMAPS_DIR = os.path.join(HERE, "worldmaps")          # 自定义区域: <名>.json + <名>_base.png
+WM_HISTORY_DIR = os.path.join(WORLDMAPS_DIR, "_history")  # 区域 JSON 快照: _history/<名>/<时间戳>.json
+
+
+def _wm_history_backup(name, tag=""):
+    """保存/删除区域前快照 worldmaps/<名>.json → _history/<名>/<时间戳>[-tag].json, 保留最近 30 份。"""
+    src = os.path.join(WORLDMAPS_DIR, name + ".json")
+    if not os.path.isfile(src):
+        return None
+    d = os.path.join(WM_HISTORY_DIR, name)
+    try:
+        os.makedirs(d, exist_ok=True)
+        ts = time.strftime("%Y%m%d-%H%M%S")
+        base = ts + (("-" + tag) if tag else "")
+        dst = os.path.join(d, base + ".json")
+        n = 1
+        while os.path.exists(dst):
+            n += 1
+            dst = os.path.join(d, base + "-%d.json" % n)
+        shutil.copyfile(src, dst)
+        olds = sorted(f for f in os.listdir(d) if f.endswith(".json"))
+        for f in olds[:-30]:
+            try:
+                os.remove(os.path.join(d, f))
+            except OSError:
+                pass
+        return dst
+    except OSError:
+        return None
 WM_NAME_RE = r"^[A-Za-z][A-Za-z0-9_]{0,31}$"
 
 
 def all_worldmap_names():
-    """官方 XML 区域 + 自定义区域 (自定义排在前, 便于选择器置顶)"""
-    return sorted(set(custom_worldmap_names())) + worldmap_names()
+    """官方 XML 区域 + 自定义区域 (自定义排在前, 便于选择器置顶; 同名只保留自定义)"""
+    custom = set(custom_worldmap_names())
+    return sorted(custom) + [n for n in worldmap_names() if n not in custom]
 
 
 def custom_worldmap_names():
@@ -766,6 +795,394 @@ def custom_worldmap_names():
     return sorted(set(out))
 
 
+CLIENT_WORLDMAP_DIR = os.path.join(GMS, "client", "BeiDou-Client", "Data", "Map", "WorldMap")
+
+
+def _wm_node_clone(n):
+    """wzimg.Node 深拷贝 (canvas png_raw 位图字节原样保留, 保证写入的 img 始终可解析)"""
+    c = wzimg.Node(n.name, n.kind, tuple(n.value) if n.kind == "vector" and n.value else n.value)
+    c.png_raw = n.png_raw
+    c.children = [_wm_node_clone(x) for x in (n.children or [])]
+    return c
+
+
+def _wm_sub_get(node, name):
+    for c in node.children or []:
+        if c.name == name:
+            return c
+    return None
+
+
+def _wm_ensure_sub(parent, name):
+    n = _wm_sub_get(parent, name)
+    if n is None or n.kind not in ("sub", "imgroot"):
+        n = wzimg.Node(name, "sub", children=[])
+        parent.children.append(n)
+    return n
+
+
+def _wm_set_string(node, name, value):
+    n = _wm_sub_get(node, name)
+    if n is None:
+        node.children.append(wzimg.Node(name, "string", value))
+    else:
+        n.kind = "string"
+        n.value = value
+
+
+def _wm_set_origin(canvas, x, y):
+    for c in canvas.children or []:
+        if c.name == "origin" and c.kind == "vector":
+            c.value = (int(x), int(y))
+            return
+    canvas.children.append(wzimg.Node("origin", "vector", (int(x), int(y))))
+
+
+def _wm_ensure_link_canvas(link_sub, ox, oy):
+    """link/linkImg canvas 占位: 已有则改 origin, 没有则建空占位 (像素随后由 wzcli addcanvas-at 写入)"""
+    n = _wm_sub_get(link_sub, "linkImg")
+    if n is None or n.kind != "canvas":
+        n = wzimg.Node("linkImg", "canvas", png_raw=b"")
+        n.children = [wzimg.Node("z", "int", 1), wzimg.Node("origin", "vector", (int(ox), int(oy)))]
+        link_sub.children.append(n)
+        return n
+    _wm_set_origin(n, ox, oy)
+    for c in n.children or []:
+        if c.name == "z" and c.kind == "int":
+            c.value = 1
+    return n
+
+
+def _wm_local_png(url):
+    u = str(url or "")
+    if u.startswith("/worldmaps/"):
+        p = os.path.join(WORLDMAPS_DIR, u[len("/worldmaps/"):])
+    elif u.startswith("/mapcanvases/"):
+        p = os.path.join(MAPCANVAS, u[len("/mapcanvases/"):].replace("/", os.sep))
+    else:
+        raise ValueError("素材 url 非法: " + u)
+    if not os.path.isfile(p):
+        raise FileNotFoundError("缺少素材: " + u)
+    return p
+
+
+def _wm_bitmap_dims(png_raw):
+    """canvas png_raw 位图头 (0x80 前缀 → int32 的 compressed int) → (w, h); 解析失败返回 None"""
+    try:
+        d = png_raw or b""
+        p = [0]
+
+        def ci():
+            b = d[p[0]] if d[p[0]] < 128 else d[p[0]] - 256
+            p[0] += 1
+            if b == -128:
+                v = int.from_bytes(d[p[0]:p[0] + 4], "little", signed=True)
+                p[0] += 4
+                return v
+            return b
+
+        w = ci()
+        h = ci()
+        return (int(w), int(h))
+    except Exception:
+        return None
+
+
+def _wm_wzcli(args):
+    r = subprocess.run([os.path.join(WZCLI_DIR, "wzcli.exe")] + [str(a) for a in args],
+                       capture_output=True, text=True, cwd=WZCLI_DIR, timeout=180)
+    if r.returncode != 0:
+        raise RuntimeError("wzcli %s 失败: %s" % (args[0], ((r.stdout or "") + (r.stderr or ""))[-300:]))
+    return r.stdout
+
+
+def _wm_detect_base_overlay(base_im, link_png, box, img):
+    """与编辑器 prepareLinkOverlays 完全一致的像素启发式 (逐像素同语义, 含其 drawImage 偏移):
+    画布尺寸 = img.w×h, 底图整体画在 (bx-ox, by-oy) 处 → 画布像素 (x,y) 对应底图像素
+    (x-(bx-ox), y-(by-oy)), 越界视为透明跳过。linkImg 内深色文字成片落在底图明亮背景上
+    → 底图缺失该跳转的常态美术 (如补丁新增的「东方神州」横幅), 返回 True。
+    box = 底图 origin (bx, by)。"""
+    from PIL import Image as PILImage
+    w, h = int(img.get("w", 0) or 0), int(img.get("h", 0) or 0)
+    if w <= 0 or h <= 0:
+        return False
+    with PILImage.open(link_png) as lim:
+        art = lim.convert("RGBA")
+    if art.size != (w, h):
+        w, h = art.size
+    bpx = base_im.load()
+    apx = art.load()
+    dx = box[0] - int(img["origin"][0])
+    dy = box[1] - int(img["origin"][1])
+    dark = 0
+    opaque = 0
+    for y in range(h):
+        byy = y - dy
+        if byy < 0 or byy >= base_im.height:
+            continue
+        for x in range(w):
+            bxx = x - dx
+            if bxx < 0 or bxx >= base_im.width:
+                continue
+            aa = apx[x, y]
+            ba = bpx[bxx, byy]
+            if aa[3] < 128 or ba[3] < 128:
+                continue
+            opaque += 1
+            if (aa[0] + aa[1] + aa[2]) / 3 < 90 and (ba[0] + ba[1] + ba[2]) / 3 > 130:
+                dark += 1
+    return bool(opaque and dark >= 200 and dark / opaque >= 0.07)
+
+
+def _wm_bake_base_overlays(base_png, box, links, scaled_tmp):
+    """把底图缺失常态美术的跳转贴图 (baseOverlay=true 或按像素检测命中) 以 85% 亮度
+    烙进底图副本 (客户端常态不画 linkImg, 不烙进 BaseImg 游戏里看不到, 如东方神州横幅)。
+    缩放系数 (img.sx/sy) 同步烘焙; 返回临时 PNG 路径, 源文件不动。"""
+    from PIL import Image as PILImage
+    with PILImage.open(base_png) as _bim:
+        base = _bim.convert("RGBA")
+    changed = False
+    for l in links:
+        img = l.get("img")
+        if not isinstance(img, dict) or not img.get("origin"):
+            continue
+        if l.get("hoverOnly") is True:
+            continue  # hoverOnly: 悬停才显示, 不烙进底图 (客户端常态本来就不画 linkImg)
+        flag = l.get("baseOverlay")
+        if flag is False:
+            continue
+        lp = _wm_local_png(img["url"])
+        if flag is not True and not _wm_detect_base_overlay(base, lp, box, img):
+            continue
+        try:
+            sxv = float(img.get("sx", 1) or 1)
+            syv = float(img.get("sy", 1) or 1)
+        except (TypeError, ValueError):
+            sxv = syv = 1.0
+        if not (0.05 <= sxv <= 20):
+            sxv = 1.0
+        if not (0.05 <= syv <= 20):
+            syv = 1.0
+        art = PILImage.open(lp).convert("RGBA")
+        if sxv != 1 or syv != 1:
+            art = art.resize((max(1, int(art.width * sxv + 0.5)), max(1, int(art.height * syv + 0.5))),
+                             PILImage.LANCZOS)
+        # 常态版 = 85% 亮度 (与编辑器 normalOverlay 一致); 悬停时客户端叠加原 linkImg 提亮
+        r, g, b2, a = art.split()
+        art = PILImage.merge("RGBA", (r.point(lambda v: int(v * 0.85)),
+                                      g.point(lambda v: int(v * 0.85)),
+                                      b2.point(lambda v: int(v * 0.85)), a))
+        base.paste(art, (box[0] - int(img["origin"][0]), box[1] - int(img["origin"][1])), art)
+        changed = True
+    if not changed:
+        return base_png
+    out = base_png + ".baked.png"
+    base.save(out)
+    scaled_tmp.append(out)
+    return out
+
+
+def import_worldmap_region_to_client(name, skip_base=False):
+    """把自定义大地图区域 (worldmaps/<名>.json) 写入客户端散装 img (Data/Map/WorldMap/<名>.img)。
+    客户端已有同名官方 img → merge 模式原位修改 (不动官方点位, 只换 JSON 给出的底图/跳转);
+    否则按 JSON 的 sourceMap 指定客户端模板 img 复制新建, 并按 JSON 重建 MapList/MapLink。
+    像素经 wzcli (MapleLib) 编码写入; 首次导入备份 .webbak; 任一步失败回滚到写入前字节。"""
+    if not regex_mod.match(WM_NAME_RE, name or ""):
+        raise ValueError("区域名非法")
+    jp = os.path.join(WORLDMAPS_DIR, name + ".json")
+    if not os.path.isfile(jp):
+        raise FileNotFoundError("缺少自定义区域 JSON: worldmaps/" + name + ".json")
+    reg = json.loads(open(jp, encoding="utf-8").read())
+    imgp = os.path.join(CLIENT_WORLDMAP_DIR, name + ".img")
+    existed = os.path.isfile(imgp)
+    if existed:
+        mode = "merge"
+        data = open(imgp, "rb").read()
+    else:
+        src = str(reg.get("sourceMap", ""))
+        tplp = os.path.join(CLIENT_WORLDMAP_DIR, src + ".img") if regex_mod.match(WM_NAME_RE, src) else None
+        if not tplp or not os.path.isfile(tplp):
+            raise ValueError("客户端无 %s.img, 且 JSON 未提供可用的 sourceMap 模板区域" % name)
+        mode = "new"
+        data = open(tplp, "rb").read()
+    bak = None
+    if existed and not os.path.exists(imgp + ".webbak"):
+        import shutil
+        bak = imgp + ".webbak"
+        shutil.copyfile(imgp, bak)  # 只备份第一次: .webbak 永远是官方原始版
+    try:
+        ivname, _ = wzimg.detect_iv(data)
+        root = wzimg.parse_img(data, ivname)
+        # 墓碑过滤: {"id": N, "deleted": true} → 从客户端 img 删除对应 MapList 点位 / MapLink 跳转
+        def _tombs(rows):
+            t = set()
+            for r in rows if isinstance(rows, list) else []:
+                if isinstance(r, dict) and r.get("deleted"):
+                    try:
+                        t.add(str(int(r["id"])))
+                    except (KeyError, TypeError, ValueError):
+                        pass
+            return t
+        spot_tombs = _tombs(reg.get("spots", []))
+        link_tombs = _tombs(reg.get("links", []))
+        spots = [s for s in reg.get("spots", []) if _wm_spot_ok(s)]
+        links = [l for l in reg.get("links", []) if _wm_link_ok(l)]
+        pixel_ops = []  # ("base"| "link", 链接id, png路径, ox, oy, z)
+        scaled_tmp = []  # 导入时按缩放系数重采样的临时 PNG, 写入后清理
+        if not skip_base and reg.get("base") and reg["base"].get("url"):
+            # skip_base=true: 只写 MapList 点位 / MapLink 跳转, 不替换客户端已有底图 BaseImg
+            b = reg["base"]
+            base_png = _wm_local_png(b["url"])
+            # 常态美术烘焙: 底图缺失横幅美术的跳转把贴图烙进底图 (客户端常态不画 linkImg)
+            base_png = _wm_bake_base_overlays(base_png, (int(b["origin"][0]), int(b["origin"][1])),
+                                              links, scaled_tmp)
+            pixel_ops.append(("base", None, base_png, int(b["origin"][0]), int(b["origin"][1]), 0))
+        if mode == "new":
+            info = _wm_ensure_sub(root, "info")
+            _wm_set_string(info, "parentMap", str(reg.get("parentMap", "WorldMap"))[:32])
+        # MapList 重建 (new/merge 统一): 客户端点位 id 必须连续 0..N-1。
+        # v83 客户端按序号遍历 MapList/MapLink, 墓碑按名删除留下的 id 空洞会让遍历中断,
+        # 表现为底图正常但点位/跳转/右键回上级异常。JSON 覆盖层的 id 只是逻辑标识,
+        # 写客户端时按保留顺序 (按 JSON id 升序) 压缩重编号, 客户端有而 JSON 未列出的
+        # 非墓碑节点原样保留并追加尾部。
+        mlist = _wm_ensure_sub(root, "MapList")
+        old_spots = {c.name: c for c in mlist.children}
+        mlist.children = []
+        kept_spots = sorted(spots, key=lambda s: int(s["id"]))
+        json_spot_ids = {str(int(s["id"])) for s in kept_spots}
+        for i, s in enumerate(kept_spots):
+            sid = str(int(s["id"]))
+            o = old_spots.get(sid)
+            n = wzimg.Node(str(i), "sub", children=[])
+            t = int(s.get("type", 0) or 0)
+            if t:
+                n.children.append(wzimg.Node("type", "int", t))
+            elif o is not None:
+                ot = _wm_sub_get(o, "type")
+                if ot is not None and ot.kind == "int":
+                    n.children.append(_wm_node_clone(ot))
+            n.children.append(wzimg.Node("mapNo", "sub",
+                                         children=[wzimg.Node(str(j), "int", int(m)) for j, m in enumerate(s.get("maps", []))]))
+            if s.get("title"):
+                n.children.append(wzimg.Node("title", "string", str(s["title"])[:64]))
+            n.children.append(wzimg.Node("spot", "vector", (int(s["spot"][0]), int(s["spot"][1]))))
+            if o is not None:
+                pth = _wm_sub_get(o, "path")
+                if pth is not None:
+                    n.children.append(_wm_node_clone(pth))
+            mlist.children.append(n)
+        # 客户端有而 JSON 未列出的点位 (非墓碑) 原样保留, 追加尾部
+        for c in old_spots.values():
+            if c.name in json_spot_ids or c.name in spot_tombs:
+                continue
+            c2 = _wm_node_clone(c)
+            c2.name = str(len(mlist.children))
+            mlist.children.append(c2)
+        # MapLink 重建 (new/merge 统一): 同 MapList, id 压缩为连续 0..N-1。
+        ml = _wm_ensure_sub(root, "MapLink")
+        old_links = {c.name: c for c in ml.children}
+        ml.children = []
+        kept_links = sorted(links, key=lambda l: int(l["id"]))
+        json_link_ids = {str(int(l["id"])) for l in kept_links}
+        tmpl = None
+        for c in old_links.values():
+            lk = _wm_sub_get(c, "link")
+            if lk is not None and _wm_sub_get(lk, "linkImg") is not None:
+                tmpl = c
+                break
+        for i, l in enumerate(kept_links):
+            sid = str(int(l["id"]))
+            o = old_links.get(sid)
+            if o is not None:
+                ln = _wm_node_clone(o)
+            elif tmpl is not None:
+                ln = _wm_node_clone(tmpl)
+                ln.children = [c for c in ln.children if c.name != "toolTip"]
+            else:
+                raise ValueError("客户端 img 无跳转结构可克隆 (MapLink 缺失)")
+            ln.name = str(i)
+            link = _wm_ensure_sub(ln, "link")
+            _wm_set_string(link, "linkMap", str(l.get("linkMap", "")))
+            tt = l.get("toolTip")
+            old_tt = _wm_sub_get(ln, "toolTip")
+            if tt:
+                _wm_set_string(ln, "toolTip", str(tt)[:64])
+            elif old_tt is not None:
+                ln.children.remove(old_tt)
+            img = l.get("img")
+            if img:
+                ox, oy = int(img["origin"][0]), int(img["origin"][1])
+                # 编辑器缩放系数 (sx/sy): 导入时烘焙成实际像素尺寸
+                try:
+                    sxv = float(img.get("sx", 1) or 1); syv = float(img.get("sy", 1) or 1)
+                except (TypeError, ValueError):
+                    sxv, syv = 1.0, 1.0
+                if not (0.05 <= sxv <= 20): sxv = 1.0
+                if not (0.05 <= syv <= 20): syv = 1.0
+                tw = int(int(img.get("w", 0)) * sxv + 0.5)
+                th = int(int(img.get("h", 0)) * syv + 0.5)
+                old_canvas = _wm_sub_get(link, "linkImg")
+                need_px = True
+                if old_canvas is not None and old_canvas.kind == "canvas":
+                    # 位图尺寸未变 (含缩放后目标尺寸) 的跳转不动像素 (只更新 origin/字符串), 避免全量重编码
+                    if _wm_bitmap_dims(old_canvas.png_raw) == (tw, th):
+                        need_px = False
+                _wm_ensure_link_canvas(link, ox, oy)
+                if need_px:
+                    png = _wm_local_png(img["url"])
+                    if sxv != 1 or syv != 1:
+                        png = _wm_scaled_png(png, sxv, syv, int(img.get("w", 0)), int(img.get("h", 0)))
+                        scaled_tmp.append(png)
+                    pixel_ops.append(("link", str(i), png, ox, oy, 1))
+            ml.children.append(ln)
+        # 客户端有而 JSON 未列出的跳转 (非墓碑) 原样保留, 追加尾部
+        for c in old_links.values():
+            if c.name in json_link_ids or c.name in link_tombs:
+                continue
+            c2 = _wm_node_clone(c)
+            c2.name = str(len(ml.children))
+            ml.children.append(c2)
+        out = wzimg.write_img(root, ivname)
+        open(imgp, "wb").write(out)
+        wzimg.parse_img(open(imgp, "rb").read(), ivname)  # 自校验
+        for kind, sid, png, ox, oy, z in pixel_ops:
+            if kind == "base":
+                _wm_wzcli(["addcanvas", imgp, "BaseImg", "0", png, ox, oy])
+            else:
+                _wm_wzcli(["addcanvas-at", imgp, "MapLink/%s/link/linkImg" % sid, png, ox, oy, z])
+        for t in scaled_tmp:
+            try:
+                os.remove(t)
+            except OSError:
+                pass
+        _wm_wzcli(["verify", imgp])
+        return {"ok": True, "region": name, "mode": mode, "img": imgp,
+                "backup": bak, "pixels": len(pixel_ops),
+                "baseWritten": (not skip_base) and bool(reg.get("base") and reg["base"].get("url"))}
+    except Exception:
+        if not existed:
+            if os.path.isfile(imgp):
+                os.remove(imgp)
+        else:
+            open(imgp, "wb").write(data)  # 回滚到写入前字节
+        raise
+
+
+def _wm_scaled_png(png, sx, sy, w, h):
+    """按缩放系数把素材 PNG 重采样为 (round(w*sx), round(h*sy)), 写临时文件返回路径。
+    编辑器拉伸 (img.sx/sy) 导入客户端时烘焙成实际像素尺寸。"""
+    import io
+    from PIL import Image as PILImage
+    with PILImage.open(png) as im:
+        im = im.convert("RGBA").resize((max(1, int(w * sx + 0.5)), max(1, int(h * sy + 0.5))), PILImage.LANCZOS)
+        buf = io.BytesIO()
+        im.save(buf, "PNG")
+    out = png + ".scaled.png"
+    with open(out, "wb") as f:
+        f.write(buf.getvalue())
+    return out
+
+
 def _wm_spot_ok(s):
     return (isinstance(s, dict) and isinstance(s.get("spot"), list) and len(s["spot"]) == 2
             and all(isinstance(v, (int, float)) for v in s["spot"])
@@ -773,13 +1190,62 @@ def _wm_spot_ok(s):
 
 
 def _wm_link_ok(l):
-    return (isinstance(l, dict) and isinstance(l.get("pos"), list) and len(l["pos"]) == 2
-            and all(isinstance(v, (int, float)) for v in l["pos"])
-            and regex_mod.match(r"^WorldMap\d{0,3}$|^[A-Za-z][A-Za-z0-9_]{0,31}$", str(l.get("linkMap", ""))))
+    pos_ok = (isinstance(l.get("pos"), list) and len(l["pos"]) == 2
+              and all(isinstance(v, (int, float)) for v in l["pos"]))
+    img_ok = (isinstance(l.get("img"), dict)
+              and isinstance(l["img"].get("url"), str)
+              and l["img"]["url"].startswith(("/worldmaps/", "/mapcanvases/"))
+              and all(isinstance(l["img"].get(k), (int, float)) for k in ("w", "h")))
+    if not (pos_ok or img_ok):
+        return False
+    return regex_mod.match(r"^WorldMap\d{0,3}$|^[A-Za-z][A-Za-z0-9_]{0,31}$", str(l.get("linkMap", "")))
+
+
+def _wm_link_from_json(l):
+    """自定义区域 JSON 跳转 → 与官方跳转同构 (pos / img / linkMap / toolTip);
+    {"id": N, "deleted": true} 为删除官方点位/跳转的墓碑标记 (merge 区域专用)。"""
+    if isinstance(l, dict) and l.get("deleted"):
+        try:
+            return {"id": int(l["id"]), "deleted": True}
+        except (KeyError, TypeError, ValueError):
+            return None
+    out = {"id": int(l.get("id", 0)),
+           "linkMap": str(l.get("linkMap", "WorldMap")),
+           "toolTip": str(l.get("toolTip", ""))[:64]}
+    if isinstance(l.get("pos"), list) and len(l["pos"]) == 2 \
+            and all(isinstance(v, (int, float)) for v in l["pos"]):
+        out["pos"] = [int(l["pos"][0]), int(l["pos"][1])]
+    img = l.get("img")
+    if isinstance(img, dict) and isinstance(img.get("url"), str) \
+            and img["url"].startswith(("/worldmaps/", "/mapcanvases/")):
+        out["img"] = {"url": img["url"],
+                      "w": int(img.get("w", 0)), "h": int(img.get("h", 0)),
+                      "origin": [int((img.get("origin") or [0, 0])[0]), int((img.get("origin") or [0, 0])[1])]}
+        # 缩放系数 (编辑模式拉伸): 0.05~20, 缺省 1 不落盘
+        try:
+            sxv, syv = float(img.get("sx", 1)), float(img.get("sy", 1))
+        except (TypeError, ValueError):
+            sxv, syv = 1.0, 1.0
+        if 0.05 <= sxv <= 20 and sxv != 1:
+            out["img"]["sx"] = round(sxv, 3)
+        if 0.05 <= syv <= 20 and syv != 1:
+            out["img"]["sy"] = round(syv, 3)
+    if isinstance(l.get("hit"), list) and len(l["hit"]) == 4 \
+            and all(isinstance(v, (int, float)) for v in l["hit"]):
+        out["hit"] = [int(v) for v in l["hit"]]
+    # 常态美术缺失标记 (编辑器像素检测): 导入客户端时把贴图烙进底图使游戏常态可见
+    if l.get("baseOverlay") is True:
+        out["baseOverlay"] = True
+    # 悬停才显示 (对齐客户端常态不画 linkImg 的行为): 网页默认不画, 导入客户端时不烙底图
+    if l.get("hoverOnly") is True:
+        out["hoverOnly"] = True
+    return out
 
 
 def custom_worldmap_region(name):
-    """自定义区域 JSON → 与 worldmap_region 同构的 region; 不存在返回 None"""
+    """自定义区域 JSON → 与 worldmap_region 同构的 region; 不存在返回 None。
+    JSON 带 "merge": true 时与同名官方区域合并: 官方底图/点位/跳转为底, 本 JSON 的
+    base / spots / links (按 id 浅合并, 新 id 追加) 覆盖其上, 用于官方区域的局部定制。"""
     if not regex_mod.match(WM_NAME_RE, name or ""):
         return None
     p = os.path.join(WORLDMAPS_DIR, name + ".json")
@@ -789,19 +1255,71 @@ def custom_worldmap_region(name):
         d = json.loads(open(p, encoding="utf-8").read())
     except Exception:
         return None
+    merge = bool(d.get("merge"))
+    reg = None
+    if merge:
+        try:
+            reg = _official_worldmap_region(name)
+        except Exception:
+            reg = None
+        if reg is None:
+            reg = {"name": name, "parentMap": "WorldMap", "base": None, "spots": [], "links": []}
+        else:
+            reg = {"name": reg["name"], "parentMap": reg["parentMap"], "base": reg["base"],
+                   "spots": [dict(s) for s in reg["spots"]], "links": [dict(l) for l in reg["links"]]}
+    else:
+        reg = {"name": name, "parentMap": "WorldMap", "base": None, "spots": [], "links": []}
     base = d.get("base") if isinstance(d.get("base"), dict) else {}
-    spots = [s for s in d.get("spots", []) if _wm_spot_ok(s)]
-    links = [l for l in d.get("links", []) if _wm_link_ok(l)]
     burl = base.get("url")
-    return {
-        "name": name,
-        "parentMap": d.get("parentMap", "WorldMap"),
-        "base": {"url": burl, "w": int(base.get("w", 0)), "h": int(base.get("h", 0)),
-                 "origin": [int(base.get("origin", [0, 0])[0]), int(base.get("origin", [0, 0])[1])]} if burl else None,
-        "spots": spots,
-        "links": links,
-        "custom": True,
-    }
+    if burl:
+        reg["base"] = {"url": str(burl), "w": int(base.get("w", 0)), "h": int(base.get("h", 0)),
+                       "origin": [int((base.get("origin") or [0, 0])[0]), int((base.get("origin") or [0, 0])[1])]}
+    spots = [s for s in d.get("spots", []) if _wm_spot_ok(s)]
+    spot_tombs = set()
+    for s in d.get("spots", []):
+        if isinstance(s, dict) and s.get("deleted"):
+            try:
+                spot_tombs.add(int(s["id"]))
+            except (KeyError, TypeError, ValueError):
+                pass
+    for s in spots:
+        s = dict(s)
+        s.setdefault("type", 0); s.setdefault("title", ""); s.setdefault("maps", [])
+        for i, old in enumerate(reg["spots"]):
+            if old.get("id") == s["id"]:
+                reg["spots"][i] = s
+                break
+        else:
+            reg["spots"].append(s)
+    links = [_wm_link_from_json(l) for l in d.get("links", []) if _wm_link_ok(l)]
+    link_tombs = set()
+    for l in d.get("links", []):
+        if isinstance(l, dict) and l.get("deleted"):
+            try:
+                link_tombs.add(int(l["id"]))
+            except (KeyError, TypeError, ValueError):
+                pass
+    for l in links:
+        for i, old in enumerate(reg["links"]):
+            if old.get("id") == l["id"]:
+                merged = dict(old); merged.update(l)
+                reg["links"][i] = merged
+                break
+        else:
+            reg["links"].append(l)
+    # merge 区域删除墓碑: 从合并结果移除官方点位/跳转, 并把墓碑 id 透传给前端 (保存时随 payload 回写)
+    if spot_tombs:
+        reg["spots"] = [o for o in reg["spots"] if o.get("id") not in spot_tombs]
+        reg["deletedSpotIds"] = sorted(spot_tombs)
+    if link_tombs:
+        reg["links"] = [o for o in reg["links"] if o.get("id") not in link_tombs]
+        reg["deletedLinkIds"] = sorted(link_tombs)
+    if d.get("parentMap"):
+        reg["parentMap"] = str(d["parentMap"])[:32]
+    reg["custom"] = True
+    if merge:
+        reg["merge"] = True
+    return reg
 
 
 def worldmap_region(name):
@@ -812,6 +1330,11 @@ def worldmap_region(name):
     custom = custom_worldmap_region(name)
     if custom is not None:
         return custom
+    return _official_worldmap_region(name)
+
+
+def _official_worldmap_region(name):
+    """解析官方 WZ XML 大地图区域 (供 worldmap_region 与自定义 merge 共用)。"""
     xmlp = os.path.join(WZ_XML, "Map.wz", "WorldMap", name + ".img.xml")
     if not os.path.isfile(xmlp):
         raise FileNotFoundError(name)
@@ -1318,14 +1841,14 @@ class Handler(BaseHTTPRequestHandler):
             elif u.startswith("/mapcanvases/") and ".." not in u:
                 fp = os.path.join(MAPCANVAS, u[len("/mapcanvases/"):].replace("/", os.sep))
                 if os.path.isfile(fp):
-                    self._send(200, "image/png", open(fp, "rb").read(), cache="3600")
+                    self._send(200, "image/png", open(fp, "rb").read())  # no-store: 换图立即生效
                 else:
                     self._send(404, "text/plain", b"no canvas png")
             elif u.startswith("/worldmaps/") and ".." not in u:
                 fp = os.path.join(WORLDMAPS_DIR, u[len("/worldmaps/"):].replace("/", os.sep))
                 if os.path.isfile(fp) and fp.lower().endswith((".png", ".json")):
                     ctype = "image/png" if fp.lower().endswith(".png") else "application/json; charset=utf-8"
-                    self._send(200, ctype, open(fp, "rb").read(), cache="3600")
+                    self._send(200, ctype, open(fp, "rb").read())  # no-store: 用户替换 PNG/JSON 后刷新即生效
                 else:
                     self._send(404, "text/plain", b"no worldmap file")
             elif u == "/api/minimap":
@@ -1355,6 +1878,27 @@ class Handler(BaseHTTPRequestHandler):
                                json.dumps(data, ensure_ascii=False).encode())
                 except Exception as e:
                     self._send(500, "text/plain", ("worldmap failed: " + str(e)).encode())
+            elif u == "/api/worldmap/history":
+                # 区域 JSON 保存历史: _history/<名>/ 下的快照列表 (新→旧)
+                qs = parse_qs(urlparse(self.path).query)
+                name = qs.get("name", [""])[0]
+                if not regex_mod.match(WM_NAME_RE, name):
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": "区域名非法"}).encode()); return
+                hd = os.path.join(WM_HISTORY_DIR, name)
+                items = []
+                if os.path.isdir(hd):
+                    for f in sorted(os.listdir(hd), reverse=True):
+                        if not f.endswith(".json"):
+                            continue
+                        fp = os.path.join(hd, f)
+                        try:
+                            items.append({"file": f,
+                                          "time": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(os.path.getmtime(fp))),
+                                          "size": os.path.getsize(fp)})
+                        except OSError:
+                            pass
+                self._send(200, "application/json",
+                           json.dumps({"ok": True, "name": name, "items": items}, ensure_ascii=False).encode())
             elif u == "/api/worldmap/find":
                 qs = parse_qs(urlparse(self.path).query)
                 mid = qs.get("map", [""])[0]
@@ -1627,10 +2171,9 @@ class Handler(BaseHTTPRequestHandler):
                         {"ok": False, "error": "只读地图: 仅自制图清单 (scripts/custom_maps.txt) 内的地图可编辑保存"}).encode()); return
                 with SAVE_LOCK:
                     cli_img = map_img_path(mid)
-                    # 备份当前
+                    # 备份当前 (shutil 为模块级导入; do_POST 内禁止局部 import, 否则恢复历史分支会 UnboundLocalError)
                     bak = cli_img + ".webbak"
                     if not os.path.exists(bak):
-                        import shutil
                         shutil.copy2(cli_img, bak)
                     root = wzimg.parse_img(open(cli_img, "rb").read(), IV)
                     apply_layer_edits(root, body.get("layers", []))
@@ -1754,8 +2297,15 @@ class Handler(BaseHTTPRequestHandler):
                 burl = str(base.get("url", ""))
                 if burl and not regex_mod.match(r"^/worldmaps/[A-Za-z0-9_]+_base\.png$", burl):
                     self._send(400, "application/json", json.dumps({"ok": False, "error": "底图 url 非法"}).encode()); return
-                spots = [s for s in reg.get("spots", []) if _wm_spot_ok(s)]
-                links = [l for l in reg.get("links", []) if _wm_link_ok(l)]
+                raw_spots = [s for s in reg.get("spots", []) if isinstance(s, dict)]
+                raw_links = [l for l in reg.get("links", []) if isinstance(l, dict)]
+                spots = [s for s in raw_spots if _wm_spot_ok(s)]
+                links = [l for l in raw_links if _wm_link_ok(l)]
+                # merge 区域删除墓碑: {"id": N, "deleted": true} 原样落盘
+                spot_tombs = sorted({int(s["id"]) for s in raw_spots
+                                     if s.get("deleted") and isinstance(s.get("id"), (int, float))})
+                link_tombs = sorted({int(l["id"]) for l in raw_links
+                                     if l.get("deleted") and isinstance(l.get("id"), (int, float))})
                 payload = {
                     "parentMap": str(reg.get("parentMap", "WorldMap"))[:32],
                     "base": {"url": burl,
@@ -1764,12 +2314,20 @@ class Handler(BaseHTTPRequestHandler):
                     "spots": [{"id": int(s.get("id", i)), "spot": [int(s["spot"][0]), int(s["spot"][1])],
                                "type": int(s.get("type", 0) or 0), "title": str(s.get("title", ""))[:64],
                                "maps": [int(m) for m in s.get("maps", [])]}
-                              for i, s in enumerate(spots)],
-                    "links": [{"id": int(l.get("id", i)), "pos": [int(l["pos"][0]), int(l["pos"][1])],
-                               "linkMap": str(l.get("linkMap", "WorldMap")), "toolTip": str(l.get("toolTip", ""))[:64]}
-                              for i, l in enumerate(links)],
+                              for i, s in enumerate(spots)]
+                    + [{"id": i, "deleted": True} for i in spot_tombs],
+                    "links": [_wm_link_from_json({"id": l.get("id", i), "pos": l.get("pos"),
+                                                  "img": l.get("img"), "hit": l.get("hit"),
+                                                  "linkMap": l.get("linkMap", "WorldMap"),
+                                                  "toolTip": l.get("toolTip", ""),
+                                                  "baseOverlay": l.get("baseOverlay")})
+                              for i, l in enumerate(links)]
+                    + [{"id": i, "deleted": True} for i in link_tombs],
                 }
+                if reg.get("merge"):
+                    payload["merge"] = True
                 os.makedirs(WORLDMAPS_DIR, exist_ok=True)
+                _wm_history_backup(name)  # 覆盖前快照当前版本
                 tmp = os.path.join(WORLDMAPS_DIR, "_" + name + ".tmp")
                 with open(tmp, "w", encoding="utf-8") as f:
                     json.dump(payload, f, ensure_ascii=False)
@@ -1791,12 +2349,23 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception as e:
                     self._send(400, "application/json", json.dumps({"ok": False, "error": "PNG 数据无效: " + str(e)}).encode()); return
                 if w <= 0 or h <= 0 or w > 8192 or h > 8192 or len(raw) > 16 * 1024 * 1024:
-                    self._send(400, "application/json", json.dumps({"ok": False, "error": "底图尺寸/大小超限"}).encode()); return
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": "图片尺寸/大小超限"}).encode()); return
+                # kind=base → 底图 <名>_base.png; kind=link → 跳转贴图 <名>_link_<id>.png (linkImg)
+                if str(body.get("kind", "base")) == "link":
+                    try:
+                        lid = int(body.get("linkId", 0))
+                    except (TypeError, ValueError):
+                        lid = 0
+                    if not (0 <= lid <= 999):
+                        self._send(400, "application/json", json.dumps({"ok": False, "error": "跳转 id 非法"}).encode()); return
+                    fname = "%s_link_%d.png" % (name, lid)
+                else:
+                    fname = name + "_base.png"
                 os.makedirs(WORLDMAPS_DIR, exist_ok=True)
-                fp = os.path.join(WORLDMAPS_DIR, name + "_base.png")
+                fp = os.path.join(WORLDMAPS_DIR, fname)
                 open(fp, "wb").write(raw)
                 self._send(200, "application/json", json.dumps(
-                    {"ok": True, "url": "/worldmaps/" + name + "_base.png", "w": w, "h": h}).encode())
+                    {"ok": True, "url": "/worldmaps/" + fname, "w": w, "h": h}).encode())
             elif u == "/api/worldmap/delete":
                 name = str(body.get("name", ""))
                 if not regex_mod.match(WM_NAME_RE, name):
@@ -1805,9 +2374,33 @@ class Handler(BaseHTTPRequestHandler):
                 for fn in (name + ".json", name + "_base.png"):
                     fp = os.path.join(WORLDMAPS_DIR, fn)
                     if os.path.isfile(fp):
+                        if fn.endswith(".json"):
+                            _wm_history_backup(name, "deleted")  # 删除前快照 (可从历史恢复)
                         os.remove(fp)
                         removed.append(fn)
                 self._send(200, "application/json", json.dumps({"ok": True, "removed": removed}).encode())
+            elif u == "/api/worldmap/history/restore":
+                # 从历史快照恢复区域 JSON (恢复前对当前版本再快照一次)
+                name = str(body.get("name", "")); fn = str(body.get("file", ""))
+                if not regex_mod.match(WM_NAME_RE, name) or \
+                        not regex_mod.match(r"^\d{8}-\d{6}(?:-[a-z]+)?(?:-\d+)?\.json$", fn):
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": "参数非法"}).encode()); return
+                src = os.path.join(WM_HISTORY_DIR, name, fn)
+                if not os.path.isfile(src):
+                    self._send(404, "application/json", json.dumps({"ok": False, "error": "快照不存在"}).encode()); return
+                _wm_history_backup(name, "restore")
+                shutil.copyfile(src, os.path.join(WORLDMAPS_DIR, name + ".json"))
+                self._send(200, "application/json", json.dumps({"ok": True, "restored": fn}).encode())
+            elif u == "/api/worldmap/import":
+                # 大地图导入客户端: 把自定义区域写进 Data/Map/WorldMap/<名>.img
+                # (官方同名 img 原位 merge, 新区域按 JSON sourceMap 模板新建; 首次自动 .webbak 备份)
+                name = str(body.get("region", ""))
+                try:
+                    res = import_worldmap_region_to_client(name, skip_base=bool(body.get("skipBase")))
+                except Exception as e:
+                    self._send(500, "application/json",
+                               json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False).encode()); return
+                self._send(200, "application/json", json.dumps(res, ensure_ascii=False).encode())
             else:
                 self._send(404, "text/plain", b"not found")
         except Exception as e:

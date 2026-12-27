@@ -13,7 +13,7 @@
     worldDrag: null, selectedSpot: -1, found: null,
     worldHoverLink: -1, worldSelLink: -1,
     wedit: { on: false, drag: null, pending: null, sel: null },   // 大地图编辑模式
-    imgs: new Map(), readyImgs: new Map(),
+    imgs: new Map(), readyImgs: new Map(), normalImgs: new Map(),
   };
 
   function toast(msg) {
@@ -29,6 +29,7 @@
     }
     return o;
   }
+  const IMG_VER = {};  // 上传/替换后按 URL 记录版本号, getImg 加 ?v= 绕过浏览器缓存
   function getImg(url) {
     if (!url) return Promise.resolve(null);
     if (S.imgs.has(url)) return S.imgs.get(url);
@@ -36,10 +37,15 @@
       const im = new Image();
       im.onload = () => { S.readyImgs.set(url, im); resolve(im); };
       im.onerror = () => resolve(null);
-      im.src = url;
+      im.src = url + (IMG_VER[url] ? (url.includes("?") ? "&" : "?") + "v=" + IMG_VER[url] : "");
     });
     S.imgs.set(url, p);
     return p;
+  }
+  function evictImg(url) {  // 图片文件内容已变: 清 JS 缓存并升版本号, 下次取图绕过 HTTP 缓存
+    if (!url) return;
+    S.imgs.delete(url); S.readyImgs.delete(url); S.normalImgs.delete(url);
+    IMG_VER[url] = Date.now();
   }
   async function loadImage(url) { return getImg(url); }
   const getJSON = async url => {
@@ -327,8 +333,65 @@
             (sy - st.clientHeight / 2 - S.worldPan.y) / S.worldZoom];
   }
 
+  // 底图未包含常态美术的跳转贴图 (如补丁新增的「东方神州」): linkImg 内带有底图没有的
+  // 深色横幅/文字, 需常驻显示常态版; 悬停时再叠加完整高亮 linkImg。
+  function prepareLinkOverlays() {
+    const R = S.region;
+    if (!R || !R.base || !R.base.origin || !R.base.url) return;
+    const bIm = S.readyImgs.get(R.base.url);
+    if (!bIm) return;
+    for (const l of R.links) {
+      if (l.baseOverlay !== undefined) continue;
+      l.baseOverlay = false;
+      if (!l.img || !l.img.origin || !l.img.url || !l.img.w || !l.img.h) continue;
+      const lIm = S.readyImgs.get(l.img.url);
+      if (!lIm) continue;
+      const w = l.img.w, h = l.img.h;
+      try {
+        const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+        const g = cv.getContext("2d", { willReadFrequently: true });
+        g.drawImage(bIm, R.base.origin[0] - l.img.origin[0], R.base.origin[1] - l.img.origin[1]);
+        const bd = g.getImageData(0, 0, w, h).data;
+        g.clearRect(0, 0, w, h);
+        g.drawImage(lIm, 0, 0, w, h);
+        const ld = g.getImageData(0, 0, w, h).data;
+        let darkOverBright = 0, opaque = 0;
+        for (let i = 0; i < bd.length; i += 4) {
+          if (ld[i + 3] < 128 || bd[i + 3] < 128) continue;
+          opaque++;
+          if ((ld[i] + ld[i + 1] + ld[i + 2]) / 3 < 90 &&
+              (bd[i] + bd[i + 1] + bd[i + 2]) / 3 > 130) darkOverBright++;
+        }
+        // 常态横幅被高亮贴图覆盖时, 深色文字/描边成片落在底图明亮背景上
+        if (opaque && darkOverBright >= 200 && darkOverBright / opaque >= .07) l.baseOverlay = true;
+      } catch (_) { /* 读取像素失败时沿用默认悬停高亮行为 */ }
+    }
+  }
+  function normalOverlay(url) {
+    if (S.normalImgs.has(url)) return S.normalImgs.get(url);
+    const im = S.readyImgs.get(url);
+    if (!im) return null;
+    const cv = document.createElement("canvas");
+    cv.width = im.naturalWidth; cv.height = im.naturalHeight;
+    const g = cv.getContext("2d", { willReadFrequently: true });
+    g.drawImage(im, 0, 0);
+    try {
+      const d = g.getImageData(0, 0, cv.width, cv.height), p = d.data;
+      for (let i = 0; i < p.length; i += 4) {
+        if (p[i + 3] < 8) continue;
+        p[i] = Math.round(p[i] * .85);
+        p[i + 1] = Math.round(p[i + 1] * .85);
+        p[i + 2] = Math.round(p[i + 2] * .85);
+      }
+      g.putImageData(d, 0, 0);
+    } catch (_) { return im; }
+    S.normalImgs.set(url, cv);
+    return cv;
+  }
+
   function drawWorld() {
     const R = S.region; if (!R) return;
+    prepareLinkOverlays();
     const cv = $("worldCanvas"), st = $("worldStage"), z = S.worldZoom;
     const dpr = window.devicePixelRatio || 1;
     cv.width = Math.round(st.clientWidth * dpr); cv.height = Math.round(st.clientHeight * dpr);
@@ -337,9 +400,9 @@
     g.setTransform(dpr, 0, 0, dpr, 0, 0);
     g.clearRect(0, 0, st.clientWidth, st.clientHeight);
     const img = rec => rec && S.readyImgs.get(rec.url);
-    const drawCanvas = (rec, dx, dy) => {
+    const drawCanvas = (rec, dx, dy, sx = 1, sy = 1) => {
       const im = img(rec);
-      if (im) g.drawImage(im, dx, dy, rec.w * z, rec.h * z);
+      if (im) g.drawImage(im, dx, dy, rec.w * sx * z, rec.h * sy * z);
     };
 
     // 1. 底图: origin 是底图中心锚点
@@ -363,19 +426,27 @@
       drawCanvas(s.path, px, py);
     }
     // 3. MapLink 跨区域跳转图标: origin 锚点对齐底图 origin 点。
-    //    linkImg 是高亮版贴图, 与游戏一致: 平时只显示底图横幅, 悬停时叠加高亮图 (变色)。
+    //    linkImg 是高亮版贴图: 常态显示底图横幅, 悬停叠加高亮图 (变色);
+    //    底图缺失常态美术的跳转 (baseOverlay) 则常驻显示常态版, 悬停显示高亮 linkImg。
     //    自定义区域无 linkImg, 用 pos 画可点击标记。
     for (const l of R.links) {
       let px, py, w = 0, h = 0;
+      const hot = S.worldHoverLink === l.id || S.worldSelLink === l.id;
+      if (l.hoverOnly && !hot) continue;  // hoverOnly: 默认不画, 鼠标悬停才显示 (对齐客户端行为)
       if (l.img && l.img.origin) {
+        const [sx, sy] = imgScaleOf(l);
         px = wScreen(-l.img.origin[0], -l.img.origin[1])[0];
         py = wScreen(-l.img.origin[0], -l.img.origin[1])[1];
-        w = l.img.w * z; h = l.img.h * z;
-        if (S.worldHoverLink === l.id || S.worldSelLink === l.id) drawCanvas(l.img, px, py);
+        w = l.img.w * sx * z; h = l.img.h * sy * z;
+        if (hot) drawCanvas(l.img, px, py, sx, sy);
+        else if (l.baseOverlay) {
+          const norm = normalOverlay(l.img.url);
+          if (norm) g.drawImage(norm, px, py, w, h);
+          else drawCanvas(l.img, px, py, sx, sy);
+        }
       } else if (l.pos) {
         [px, py] = wScreen(l.pos[0], l.pos[1]);
         w = h = 26 * z;
-        const hot = S.worldHoverLink === l.id || S.worldSelLink === l.id;
         g.beginPath(); g.arc(px + w / 2, py + h / 2, 11 * z, 0, Math.PI * 2);
         g.fillStyle = hot ? "rgba(255,205,80,.85)" : "rgba(70,150,255,.55)";
         g.fill(); g.strokeStyle = "#101319"; g.lineWidth = 1.5; g.stroke();
@@ -390,8 +461,8 @@
           g.fillText(l.toolTip, px + w / 2 - 28 * z, py + h + 12 * z);
         }
       } else continue;
-      g.strokeStyle = (S.worldHoverLink === l.id || S.worldSelLink === l.id) ? "rgba(255,225,120,.95)" : "rgba(255,215,110,.3)";
-      g.lineWidth = (S.worldHoverLink === l.id || S.worldSelLink === l.id) ? 2 : 1;
+      g.strokeStyle = hot ? "rgba(255,225,120,.95)" : "rgba(255,215,110,.3)";
+      g.lineWidth = hot ? 2 : 1;
       g.strokeRect(px, py, w, h);
     }
     // 4. MapList 点位
@@ -411,18 +482,55 @@
         g.beginPath(); g.arc(px, py, 6.5 * Math.sqrt(z), 0, Math.PI * 2); g.stroke();
       }
     }
-    // 5. 编辑模式选中标记
+    // 5. 编辑模式选中标记: 带贴图跳转 = 选框 + 8 个缩放手柄; 其余 = 虚线圆
     if (S.wedit.on && S.wedit.sel) {
       const obj = wEditSelObj();
       if (obj) {
-        let cx, cy;
-        if (S.wedit.sel.kind === "spot") [cx, cy] = wScreen(obj.spot[0], obj.spot[1]);
-        else if (obj.pos) [cx, cy] = wScreen(obj.pos[0] + 13, obj.pos[1] + 13);
-        if (cx !== undefined) {
-          g.setLineDash([4, 3]);
+        if (S.wedit.sel.kind === "link" && obj.img && obj.img.origin) {
+          const r0 = linkImgRect(obj);
+          const [px, py] = wScreen(r0.x, r0.y);
+          const w0 = r0.w * z, h0 = r0.h * z;
           g.strokeStyle = "#ffd76e"; g.lineWidth = 1.5;
-          g.beginPath(); g.arc(cx, cy, 14 * Math.sqrt(z), 0, Math.PI * 2); g.stroke();
-          g.setLineDash([]);
+          g.strokeRect(px, py, w0, h0);
+          g.fillStyle = "#fff";
+          for (const [, fx, fy] of WM_HANDLES) {
+            g.fillRect(px + w0 * fx - 4, py + h0 * fy - 4, 8, 8);
+            g.strokeRect(px + w0 * fx - 3.5, py + h0 * fy - 3.5, 7, 7);
+          }
+        } else {
+          let cx, cy;
+          if (S.wedit.sel.kind === "spot") [cx, cy] = wScreen(obj.spot[0], obj.spot[1]);
+          else if (obj.pos) [cx, cy] = wScreen(obj.pos[0] + 13, obj.pos[1] + 13);
+          if (cx !== undefined) {
+            g.setLineDash([4, 3]);
+            g.strokeStyle = "#ffd76e"; g.lineWidth = 1.5;
+            g.beginPath(); g.arc(cx, cy, 14 * Math.sqrt(z), 0, Math.PI * 2); g.stroke();
+            g.setLineDash([]);
+          }
+        }
+      }
+    }
+    // 6. 悬停跳转提示: 显示 toolTip 与 linkMap 目标区域
+    if (S.worldHoverLink !== -1) {
+      const l = R.links.find(x => x.id === S.worldHoverLink);
+      if (l) {
+        let tx, ty, lh = 0;
+        if (l.img && l.img.origin) { [tx, ty] = wScreen(-l.img.origin[0], -l.img.origin[1]); lh = l.img.h * imgScaleOf(l)[1] * z; }
+        else if (l.pos) { [tx, ty] = wScreen(l.pos[0], l.pos[1]); lh = 26 * z; }
+        if (tx !== undefined) {
+          const text = (l.toolTip ? l.toolTip + "  " : "") + "↗ " + (l.linkMap || "");
+          g.font = "12px system-ui";
+          const tw = Math.ceil(g.measureText(text).width) + 14, bh = 22;
+          let bx = tx, by = ty - bh - 4;
+          if (by < 4) by = ty + lh + 4;
+          bx = Math.max(4, Math.min(bx, st.clientWidth - tw - 4));
+          by = Math.max(4, Math.min(by, st.clientHeight - bh - 4));
+          g.fillStyle = "rgba(16,19,25,.9)"; g.fillRect(bx, by, tw, bh);
+          g.strokeStyle = "rgba(255,215,110,.85)"; g.lineWidth = 1;
+          g.strokeRect(bx + .5, by + .5, tw - 1, bh - 1);
+          g.fillStyle = "#ffe08a"; g.textBaseline = "middle";
+          g.fillText(text, bx + 7, by + bh / 2);
+          g.textBaseline = "alphabetic";
         }
       }
     }
@@ -498,17 +606,36 @@
     cv.addEventListener("pointerup", () => S.miniDrag = false);
     cv.addEventListener("pointerleave", () => { S.hover = null; if (S.mini) drawMini(); });
   }
-  function linkTL(l) {
-    // canvas origin 锚点对齐底图 origin 点 → top-left = -origin
-    return l.img && l.img.origin ? [-l.img.origin[0], -l.img.origin[1]] : null;
+  function linkRect(l) {
+    // 命中矩形 (世界坐标): hit 优先, 其次 img/origin (含缩放), 最后 pos 标记
+    if (l.hit) return { x: l.hit[0], y: l.hit[1], w: l.hit[2], h: l.hit[3] };
+    if (l.img && l.img.origin) {
+      const [sx, sy] = imgScaleOf(l);
+      return { x: -l.img.origin[0], y: -l.img.origin[1], w: l.img.w * sx, h: l.img.h * sy };
+    }
+    if (l.pos) return { x: l.pos[0], y: l.pos[1], w: 26, h: 26 };
+    return null;
+  }
+  function imgScaleOf(l) {
+    // img 缩放系数 (sx/sy 缺省 1), 供渲染/命中/拉伸共用
+    return [Number(l.img.sx) > 0 ? +l.img.sx : 1, Number(l.img.sy) > 0 ? +l.img.sy : 1];
+  }
+  function linkImgRect(l) {
+    // img 贴图的世界矩形 (含缩放; 不考虑 hit 自定义命中区, 缩放手柄/选框专用)
+    const [sx, sy] = imgScaleOf(l);
+    return { x: -l.img.origin[0], y: -l.img.origin[1], w: l.img.w * sx, h: l.img.h * sy };
   }
   function linkAt(u, v) {
-    for (const l of S.region.links) {
-      let tl, w, h;
-      if (l.img && l.img.origin) { tl = linkTL(l); w = l.img.w; h = l.img.h; }
-      else if (l.pos) { tl = l.pos; w = h = 26; }
-      else continue;
-      if (u >= tl[0] && u <= tl[0] + w && v >= tl[1] && v <= tl[1] + h) return l;
+    // 重叠时小命中区优先 (如冒险岛木牌入口叠在大区域跳转之上)
+    const idx = S.region.links.map((l, i) => i).sort((a, b) => {
+      const ra = linkRect(S.region.links[a]) || { w: 1e9, h: 1e9 };
+      const rb = linkRect(S.region.links[b]) || { w: 1e9, h: 1e9 };
+      return ra.w * ra.h - rb.w * rb.h;
+    });
+    for (const i of idx) {
+      const r = linkRect(S.region.links[i]);
+      if (!r) continue;
+      if (u >= r.x && u <= r.x + r.w && v >= r.y && v <= r.y + r.h) return S.region.links[i];
     }
     return null;
   }
@@ -526,6 +653,21 @@
     if (w.sel.kind === "spot") return S.region.spots.find(x => x.id === w.sel.id) || null;
     return S.region.links.find(x => x.id === w.sel.id) || null;
   }
+  // 编辑模式缩放手柄: 4 边 + 4 角, 屏幕坐标命中半径 7px (左右上下自由拉伸)
+  const WM_HANDLES = [["nw", 0, 0], ["n", .5, 0], ["ne", 1, 0], ["e", 1, .5], ["se", 1, 1], ["s", .5, 1], ["sw", 0, 1], ["w", 0, .5]];
+  const WM_HANDLE_CURSORS = { n: "ns-resize", s: "ns-resize", e: "ew-resize", w: "ew-resize", ne: "nesw-resize", sw: "nesw-resize", nw: "nwse-resize", se: "nwse-resize" };
+  function selLinkHandleAt(mx, my) {
+    if (!S.wedit.on || !S.region || !S.wedit.sel || S.wedit.sel.kind !== "link") return null;
+    const obj = wEditSelObj();
+    if (!obj || !obj.img || !obj.img.origin) return null;
+    const r = linkImgRect(obj);
+    const [px, py] = wScreen(r.x, r.y);
+    const w = r.w * S.worldZoom, h = r.h * S.worldZoom;
+    for (const [name, fx, fy] of WM_HANDLES) {
+      if (Math.abs(mx - (px + w * fx)) <= 7 && Math.abs(my - (py + h * fy)) <= 7) return name;
+    }
+    return null;
+  }
 
   function bindWorldPointer() {
     const cv = $("worldCanvas");
@@ -535,10 +677,21 @@
       const r = cv.getBoundingClientRect();
       const [u, v] = s2w(e.clientX - r.left, e.clientY - r.top);
       if (S.wedit.on && e.button === 0) {
-        // 编辑模式: 命中点位/自定义跳转 → 开始拖动
+        // 编辑模式: 选中带贴图跳转的缩放手柄优先 → 开始拉伸
+        const mxs = e.clientX - r.left, mys = e.clientY - r.top;
+        const hnd = selLinkHandleAt(mxs, mys);
+        if (hnd) {
+          const obj = wEditSelObj();
+          if (obj && obj.img && obj.img.origin) {
+            S.wedit.drag = { kind: "resize", obj, handle: hnd, rect: linkImgRect(obj), moved: false };
+            return;
+          }
+        }
+        // 带贴图的跳转 (img.origin 锚点) 与 pos 标记跳转都可拖动
         const hitLink = linkAt(u, v);
-        if (hitLink && hitLink.pos) {
-          S.wedit.drag = { kind: "link", obj: hitLink, dx: hitLink.pos[0] - u, dy: hitLink.pos[1] - v, moved: false };
+        if (hitLink && (hitLink.pos || (hitLink.img && hitLink.img.origin))) {
+          const anchor = hitLink.pos || [-hitLink.img.origin[0], -hitLink.img.origin[1]];
+          S.wedit.drag = { kind: "link", obj: hitLink, dx: anchor[0] - u, dy: anchor[1] - v, moved: false };
           return;
         }
         const hitSpot = spotAt(u, v);
@@ -554,7 +707,27 @@
         const d = S.wedit.drag;
         const r = cv.getBoundingClientRect(), [u, v] = s2w(e.clientX - r.left, e.clientY - r.top);
         if (d.kind === "spot") d.obj.spot = [Math.round(u + d.dx), Math.round(v + d.dy)];
-        else d.obj.pos = [Math.round(u + d.dx), Math.round(v + d.dy)];
+        else if (d.kind === "resize") {
+          // 拉伸: 对应边跟随指针, 对侧固定; 同步 origin 锚点与 pos
+          const R0 = d.rect, im = d.obj.img;
+          let x0 = R0.x, y0 = R0.y, x1 = R0.x + R0.w, y1 = R0.y + R0.h;
+          if (d.handle.includes("w")) x0 = u;
+          if (d.handle.includes("e")) x1 = u;
+          if (d.handle.includes("n")) y0 = v;
+          if (d.handle.includes("s")) y1 = v;
+          if (x1 - x0 < 4) x1 = x0 + 4;
+          if (y1 - y0 < 4) y1 = y0 + 4;
+          im.sx = Math.max(0.05, Math.round((x1 - x0) / im.w * 1000) / 1000);
+          im.sy = Math.max(0.05, Math.round((y1 - y0) / im.h * 1000) / 1000);
+          im.origin = [Math.round(-x0), Math.round(-y0)];
+          d.obj.pos = [-im.origin[0], -im.origin[1]];
+        }
+        else {
+          const p = [Math.round(u + d.dx), Math.round(v + d.dy)];
+          d.obj.pos = p;
+          // 带贴图的跳转: 同步 origin 锚点 (渲染位置由 img.origin 决定)
+          if (d.obj.img && d.obj.img.origin) d.obj.img.origin = [-p[0], -p[1]];
+        }
         d.moved = true;
         drawWorld(); renderWorldEditForm();
         return;
@@ -567,8 +740,14 @@
         return;
       }
       if (!S.region) return;
-      // 悬停跳转图标高亮 (与游戏"变色"行为一致)
-      const r = cv.getBoundingClientRect(), [u, v] = s2w(e.clientX - r.left, e.clientY - r.top);
+      // 悬停跳转图标高亮 (与游戏"变色"行为一致); 编辑模式手柄悬停 → 拉伸光标
+      const r = cv.getBoundingClientRect(), mxs = e.clientX - r.left, mys = e.clientY - r.top;
+      if (S.wedit.on) {
+        const hnd = selLinkHandleAt(mxs, mys);
+        cv.style.cursor = hnd ? WM_HANDLE_CURSORS[hnd] : "";
+        if (hnd) return;
+      }
+      const [u, v] = s2w(mxs, mys);
       const hit = linkAt(u, v);
       const hid = hit ? hit.id : -1;
       if (S.worldHoverLink !== hid) {
@@ -579,13 +758,21 @@
     });
     cv.addEventListener("pointerup", e => {
       const d = S.wedit.drag;
-      if (d) {
+      if (d && d.moved) {
+        // 真实拖动结束: 拖动者自动成为选中项
         S.wedit.drag = null;
-        if (d.moved) { renderWorldEditForm(); }
+        if (S.wedit.on) {
+          S.wedit.sel = { kind: d.kind === "spot" ? "spot" : "link", id: d.obj.id };
+          if (d.kind !== "spot") S.worldSelLink = d.obj.id; else S.selectedSpot = d.obj.id;
+        }
+        renderWorldEditForm(); renderSpotList(); drawWorld();
         return;
       }
+      S.wedit.drag = null;  // 原地点击 (未移动) → 继续走下方选中/落位逻辑, 不吞掉点选
       const wd = S.worldDrag; S.worldDrag = null;
-      if (!wd || !S.region || wd.moved) return;
+      if (!S.region) return;
+      if (wd && wd.moved) return;  // 画布平移结束
+      if (!wd && !d) return;       // 与画布无关的松手
       const r = cv.getBoundingClientRect(), [u, v] = s2w(e.clientX - r.left, e.clientY - r.top);
       // 编辑模式: 待放置元素 → 空白处点击落位
       if (S.wedit.on && S.wedit.pending) {
@@ -673,14 +860,22 @@
     syncWorldEditButtons(); renderWorldEditForm(); drawWorld();
     toast(kind === "spot" ? "已添加点位 — 在表单里填地图编号" : "已添加跳转 — linkMap 填目标区域名");
   }
+  function recordWorldTomb(kind, id) {
+    // merge 区域删除官方点位/跳转 → 记录墓碑 id (保存时回写 JSON)
+    const key = "deleted" + kind + "Ids";
+    const arr = S.region[key] || (S.region[key] = []);
+    if (!arr.includes(id)) arr.push(id);
+  }
   function deleteWorldSelection() {
     const w = S.wedit; if (!w.on || !w.sel || !S.region) return;
     if (w.sel.kind === "spot") {
       S.region.spots = S.region.spots.filter(x => x.id !== w.sel.id);
       S.selectedSpot = -1;
+      if (S.region.merge) recordWorldTomb("Spot", w.sel.id);
     } else {
       S.region.links = S.region.links.filter(x => x.id !== w.sel.id);
       S.worldSelLink = -1;
+      if (S.region.merge) recordWorldTomb("Link", w.sel.id);
     }
     w.sel = null;
     renderSpotList(); renderWorldEditForm(); drawWorld(); syncWorldEditButtons();
@@ -723,6 +918,34 @@
       box.appendChild(_wmField("Y", obj.pos[1], v => { obj.pos[1] = Math.round(v); drawWorld(); }, true));
       box.appendChild(_wmField("目标区域", obj.linkMap, v => { obj.linkMap = v.trim() || "WorldMap"; renderSpotList(); }));
       box.appendChild(_wmField("提示", obj.toolTip || "", v => { obj.toolTip = v; drawWorld(); }));
+      if (obj.img) {
+        const [scx, scy] = imgScaleOf(obj);
+        box.appendChild(_wmField("缩放X", scx, v => { obj.img.sx = Math.max(0.05, Math.round((+v || 1) * 1000) / 1000); drawWorld(); }, true));
+        box.appendChild(_wmField("缩放Y", scy, v => { obj.img.sy = Math.max(0.05, Math.round((+v || 1) * 1000) / 1000); drawWorld(); }, true));
+      }
+      const rowU = document.createElement("div"); rowU.className = "row";
+      rowU.innerHTML = "<label>贴图</label>";
+      const ub = document.createElement("button"); ub.className = "gray"; ub.style.flex = "1";
+      ub.textContent = obj.img ? "替换跳转图 (linkImg)" : "上传跳转图 (linkImg)";
+      ub.onclick = () => { const lf = $("worldLinkFile"); if (lf) lf.click(); };
+      rowU.appendChild(ub);
+      if (obj.img) {
+        const rb = document.createElement("button"); rb.className = "chip"; rb.textContent = "×";
+        rb.title = "移除跳转图 (回到圆点标记)";
+        rb.onclick = () => { delete obj.img; delete obj.hit; delete obj.baseOverlay; drawWorld(); renderWorldEditForm(); };
+        rowU.appendChild(rb);
+      }
+      box.appendChild(rowU);
+      const rowH = document.createElement("div"); rowH.className = "row";
+      rowH.innerHTML = "<label>显示</label>";
+      const chk = document.createElement("input"); chk.type = "checkbox";
+      chk.checked = obj.hoverOnly === true;
+      chk.onchange = () => { if (chk.checked) obj.hoverOnly = true; else delete obj.hoverOnly; drawWorld(); };
+      rowH.appendChild(chk);
+      const hlab = document.createElement("span");
+      hlab.textContent = "悬停才显示 (默认隐藏, 不烙进客户端底图)";
+      hlab.style.cssText = "font-size:11px;opacity:.75;line-height:2";
+      rowH.appendChild(hlab); box.appendChild(rowH);
     }
     const R = S.region;
     if (R.base && R.custom) {
@@ -735,27 +958,39 @@
     $("btnWorldEdit").textContent = w.on ? "✅ 退出编辑" : "✏ 进入编辑";
     $("btnWorldEdit").className = w.on ? "green" : "gray";
     $("btnWorldSave").disabled = !w.on;
+    $("btnWorldHistory").disabled = !w.on;
     $("btnAddSpot").classList.toggle("on", w.pending === "spot");
     $("btnAddLink").classList.toggle("on", w.pending === "link");
   }
   async function uploadWorldBase(file) {
     if (!file || !S.region) return;
-    if (!S.wedit.on) $("btnWorldEdit").click();
+    // 常态可用: 不强制进入编辑模式
     let R = S.region;
     if (!R.custom) {
-      // 官方区域 → 转为自定义草稿 (复制点位与跳转布局)
-      const name = prompt("官方区域不能直接覆盖, 请输入新自定义区域名 (字母开头):", R.name + "_custom");
-      if (!name || !/^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(name.trim())) return;
-      const old = R;
-      S.region = R = {
-        name: name.trim(), parentMap: old.name, custom: true, base: null,
-        spots: old.spots.map(s => ({ id: s.id, spot: [...s.spot], type: s.type, title: s.title || "", maps: [...(s.maps || [])] })),
-        links: old.links.map(l => ({
-          id: l.id, linkMap: l.linkMap, toolTip: l.toolTip || "",
-          pos: l.img && l.img.origin ? [-l.img.origin[0], -l.img.origin[1]] : [0, 0],
-        })),
-      };
-      renderSpotList();
+      // 官方区域 → 选择: 原名覆盖 (遮蔽官方版) 或另存新自定义区域
+      const over = confirm(
+        "「" + R.name + "」目前是官方 WZ 区域。\n\n" +
+        "【确定】= 直接覆盖本区域: 保存 worldmaps/" + R.name + ".json 遮蔽官方版,\n" +
+        "        官方点位/跳转按 id 自动合并保留, 可用「🕘 历史」回滚\n\n" +
+        "【取消】= 另存为新自定义区域 (官方原版不受影响)");
+      if (over) {
+        // 原地覆盖: 保留官方点位/跳转布局, 保存时按原名写回 (服务端与官方同名时自动 merge)
+        R.merge = true;   // 删除官方点位/跳转会记录墓碑, 不会被官方数据复活
+        R.custom = true;  // 转为自定义编辑态, 保存时跳过改名询问
+      } else {
+        const name = prompt("请输入新自定义区域名 (字母开头):", R.name + "_custom");
+        if (!name || !/^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(name.trim())) return;
+        const old = R;
+        S.region = R = {
+          name: name.trim(), parentMap: old.name, custom: true, base: null,
+          spots: old.spots.map(s => ({ id: s.id, spot: [...s.spot], type: s.type, title: s.title || "", maps: [...(s.maps || [])] })),
+          links: old.links.map(l => ({
+            id: l.id, linkMap: l.linkMap, toolTip: l.toolTip || "",
+            pos: l.img && l.img.origin ? [-l.img.origin[0], -l.img.origin[1]] : [0, 0],
+          })),
+        };
+        renderSpotList();
+      }
     }
     const dataURL = await new Promise((res, rej) => {
       const rd = new FileReader();
@@ -764,12 +999,46 @@
     });
     const r = await postJSON("/api/worldmap/upload", { name: R.name, data: dataURL.split(",")[1] });
     R.base = { url: r.url, w: r.w, h: r.h, origin: [Math.round(r.w / 2), Math.round(r.h / 2)] };
+    evictImg(r.url);  // 同名覆盖上传: 绕过浏览器缓存取新图
     await loadImage(r.url);
     renderWorldEditForm(); drawWorld();
     toast("底图已上传 " + r.w + "×" + r.h + " — 记得保存区域");
   }
+  async function uploadWorldLinkImg(file) {
+    // 上传 Link 图 (小型跳转贴图 linkImg): 选中跳转时替换其贴图; 否则新建一个带贴图的跳转
+    // 存 worldmaps/<名>_link_<id>.png, 图默认放在画布中央, 拖动摆放后在表单里填目标区域建关联
+    const R = S.region;
+    if (!file || !R) { toast("先载入区域"); return; }
+    if (!R.custom) { toast("官方区域请先「保存区域」转为自定义 JSON, 再上传 Link 图"); return; }
+    const dataURL = await new Promise((res, rej) => {
+      const rd = new FileReader();
+      rd.onload = () => res(rd.result); rd.onerror = () => rej(new Error("读取文件失败"));
+      rd.readAsDataURL(file);
+    });
+    const sel = (S.wedit.on && S.wedit.sel && S.wedit.sel.kind === "link")
+      ? R.links.find(x => x.id === S.wedit.sel.id) : null;
+    let l;
+    if (sel) {
+      l = sel;  // 已选中跳转: 直接替换它的贴图
+    } else {
+      l = { id: nextWorldId(R.links), pos: [0, 0], linkMap: "WorldMap", toolTip: "" };
+      R.links.push(l);
+      S.wedit.sel = { kind: "link", id: l.id }; S.worldSelLink = l.id;
+    }
+    const r = await postJSON("/api/worldmap/upload", { name: R.name, kind: "link", linkId: l.id, data: dataURL.split(",")[1] });
+    l.img = { url: r.url, w: r.w, h: r.h, origin: [Math.round(r.w / 2), Math.round(r.h / 2)] };
+    l.pos = [-l.img.origin[0], -l.img.origin[1]];  // 图默认居中放在画布中央
+    delete l.baseOverlay;
+    evictImg(r.url);
+    await loadImage(r.url);
+    if (!S.wedit.on) $("btnWorldEdit").click();  // 自动进编辑模式, 方便拖动摆放
+    renderWorldEditForm(); drawWorld();
+    toast("Link 图已上传 " + r.w + "×" + r.h + " — " + (sel ? "已替换选中跳转的贴图" : "已新建跳转 (图居中)") +
+          ", 拖到合适位置, 在表单「目标区域」填关联, 记得保存区域");
+  }
   async function saveWorldRegion() {
     const R = S.region; if (!R) return;
+    prepareLinkOverlays();  // 确保 baseOverlay (常态美术缺失) 标记已计算, 导入客户端时据此烙底图
     let name = R.name;
     if (!R.custom) {
       const inp = prompt("该区域来自官方 WZ。以自定义 JSON 保存后会优先显示。\n留空原名直接覆盖, 或输入新名另存:", R.name + "_custom");
@@ -781,12 +1050,23 @@
       region: {
         parentMap: R.parentMap || "WorldMap",
         base: R.base || null,
-        spots: R.spots.map(s => ({ id: s.id, spot: [...s.spot], type: s.type, title: s.title || "", maps: [...(s.maps || [])] })),
-        links: R.links.map(l => ({
-          id: l.id,
-          pos: l.pos ? [...l.pos] : (l.img && l.img.origin ? [-l.img.origin[0], -l.img.origin[1]] : [0, 0]),
-          linkMap: l.linkMap, toolTip: l.toolTip || "",
-        })),
+        merge: R.merge || undefined,
+        spots: [
+          ...R.spots.map(s => ({ id: s.id, spot: [...s.spot], type: s.type, title: s.title || "", maps: [...(s.maps || [])] })),
+          ...(R.merge && R.deletedSpotIds ? R.deletedSpotIds.map(id => ({ id, deleted: true })) : []),
+        ],
+        links: [
+          ...R.links.map(l => ({
+            id: l.id,
+            pos: l.pos ? [...l.pos] : (l.img && l.img.origin ? [-l.img.origin[0], -l.img.origin[1]] : [0, 0]),
+            img: l.img ? { ...l.img } : undefined,
+            hit: l.hit ? [...l.hit] : undefined,
+            linkMap: l.linkMap, toolTip: l.toolTip || "",
+            baseOverlay: l.baseOverlay === true ? true : undefined,
+            hoverOnly: l.hoverOnly === true ? true : undefined,
+          })),
+          ...(R.merge && R.deletedLinkIds ? R.deletedLinkIds.map(id => ({ id, deleted: true })) : []),
+        ],
       },
     };
     try {
@@ -796,6 +1076,22 @@
       await loadWorld(name);
     } catch (e) { toast("保存失败: " + e.message); }
   }
+  async function importWorldClient(skipBase) {
+    const R = S.region; if (!R) return;
+    if (!R.custom) { toast("当前是官方区域 (无自定义 JSON)。请先在编辑模式保存为自定义区域"); return; }
+    const scope = skipBase
+      ? "仅导入点位 (MapList) 与跳转 (MapLink), 不替换客户端已有底图 BaseImg"
+      : "导入底图 (BaseImg) + 点位 + 跳转";
+    if (!confirm("把「" + R.name + "」写入游戏客户端 Data/Map/WorldMap/" + R.name + ".img?\n" +
+      "本次: " + scope + "\n" +
+      "官方同名 img 会原位合并修改 (首次导入自动备份 .webbak); 新区域按模板新建。\n导入后需重启游戏客户端才能看到效果。")) return;
+    try {
+      const r = await postJSON("/api/worldmap/import", { region: R.name, skipBase: skipBase === true });
+      toast("已导入客户端: " + r.region + " (" + (r.mode === "new" ? "新建" : "合并") +
+            ", " + r.pixels + " 张贴图" + (r.baseWritten === false ? ", 未动底图" : "") +
+            (r.backup ? ", 备份 " + r.backup.replace(/^.*[\\\\/]/, "") : "") + ")");
+    } catch (e) { toast("导入失败: " + e.message); }
+  }
   function bindWorldEditUI() {
     $("btnWorldEdit").onclick = () => {
       if (!S.region) { toast("先载入区域"); return; }
@@ -803,7 +1099,7 @@
       S.wedit.pending = null; S.wedit.drag = null;
       $("worldCanvas").style.cursor = S.wedit.on ? "crosshair" : "";
       syncWorldEditButtons(); renderWorldEditForm(); drawWorld();
-      if (S.wedit.on) toast("编辑模式: 拖动点位/跳转调整位置; ＋按钮后在画布点击落位");
+      if (S.wedit.on) toast("编辑模式: 拖动点位/跳转调整位置; 选中带图跳转后可拖边角手柄拉伸缩放; ＋按钮后在画布点击落位");
     };
     $("btnAddSpot").onclick = () => {
       S.wedit.pending = S.wedit.pending === "spot" ? null : "spot";
@@ -817,16 +1113,57 @@
     };
     $("btnDelSel").onclick = deleteWorldSelection;
     $("btnWorldBase").onclick = () => { if (!S.region) { toast("先载入区域"); return; } $("worldBaseFile").click(); };
+    $("btnWorldLinkImg") && ($("btnWorldLinkImg").onclick = () => { if (!S.region) { toast("先载入区域"); return; } const lf = $("worldLinkFile"); if (lf) lf.click(); });
     $("worldBaseFile").onchange = e => {
       const f = e.target.files[0];
       e.target.value = "";
       if (f) uploadWorldBase(f).catch(err => toast(err.message));
     };
+    $("worldLinkFile") && ($("worldLinkFile").onchange = e => {
+      const f = e.target.files[0];
+      e.target.value = "";
+      if (f) uploadWorldLinkImg(f).catch(err => toast(err.message));
+    });
     $("btnWorldSave").onclick = () => saveWorldRegion().catch(e => toast(e.message));
+    $("btnWorldHistory").onclick = async () => {
+      if (!S.region) { toast("先载入区域"); return; }
+      try {
+        const r = await fetch("/api/worldmap/history?name=" + encodeURIComponent(S.region.name)).then(x => x.json());
+        const box = $("worldEditForm"); box.innerHTML = "";
+        const head = document.createElement("div"); head.className = "hint";
+        head.textContent = r.items?.length
+          ? `「${S.region.name}」保存历史 ${r.items.length} 份 — 点「恢复」回滚 (恢复前自动备份当前版)`
+          : "暂无历史记录 — 每次保存区域/删除区域时自动生成快照";
+        box.appendChild(head);
+        for (const it of (r.items || [])) {
+          const row = document.createElement("div"); row.className = "row";
+          const lb = document.createElement("label"); lb.style.flex = "1";
+          lb.textContent = `${it.time} · ${(it.size / 1024).toFixed(1)}KB${it.file.includes("-deleted") ? " · 删除前" : ""}`;
+          const btn = document.createElement("button"); btn.textContent = "恢复";
+          btn.onclick = async () => {
+            if (!confirm("把区域「" + S.region.name + "」回滚到 " + it.time + " 的快照?")) return;
+            try {
+              const res = await postJSON("/api/worldmap/history/restore", { name: S.region.name, file: it.file });
+              if (res.ok) { toast("已恢复 " + it.time + " — 重新载入区域"); await loadWorld(S.region.name); }
+              else toast("恢复失败: " + (res.error || "未知错误"));
+            } catch (err) { toast("恢复失败: " + err.message); }
+          };
+          row.appendChild(lb); row.appendChild(btn); box.appendChild(row);
+        }
+      } catch (e) { toast("读取历史失败: " + e.message); }
+    };
+    $("btnWorldImport").onclick = () => importWorldClient(false).catch(e => toast(e.message));
+    $("btnWorldImportNoBase") && ($("btnWorldImportNoBase").onclick = () => importWorldClient(true).catch(e => toast(e.message)));
     document.addEventListener("keydown", e => {
-      if (!S.wedit.on || !S.wedit.sel) return;
+      if (!S.wedit.on) return;
       const tag = (document.activeElement && document.activeElement.tagName) || "";
       if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "Escape") {
+        // Esc: 取消待放置 / 取消选中 (再次 Esc 无操作)
+        S.wedit.pending = null; S.wedit.sel = null; S.selectedSpot = -1; S.worldSelLink = -1;
+        syncWorldEditButtons(); renderWorldEditForm(); renderSpotList(); drawWorld();
+      }
+      if (!S.wedit.sel) return;
       if (e.key === "Delete" || e.key === "Backspace") { e.preventDefault(); deleteWorldSelection(); }
     });
   }
@@ -902,5 +1239,7 @@
     try { await loadMini(S.mapId); } catch (e) { toast("小地图载入失败: " + e.message); }
     try { await locateMap(true); } catch (e) { toast("大地图载入失败: " + e.message); }
   }
+  // 调试/自动化验证钩子 (只读): 暴露大地图状态与坐标换算
+  window.__WM = { S: S, wScreen: wScreen, s2w: s2w, linkAt: linkAt, loadWorld: loadWorld, locateMap: locateMap };
   init();
 })();

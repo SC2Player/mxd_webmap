@@ -10,10 +10,42 @@
 
 ### 修复
 
+- **大地图导入客户端墓碑删除留下 id 空洞 → 游戏内大地图跳转/右键回上级异常**（`server.py`）：merge 模式按墓碑名直接删除客户端 img 的 MapList/MapLink 子节点，导致 id 不连续（实测 WorldMap.img MapList 剩 0~23、34、35 缺 24~33；MapLink 剩 0~10、14、15 缺 11~13）。v83 客户端按序号遍历 MapList/MapLink，官方 WZ 恒为连续 0..N-1，id 空洞使遍历中断 —— 表现为打开/右键切换到上级 WorldMap 时底图（BaseImg 先解析）能显示，但点位/跳转（Link Map）全错。**修复**：merge 模式 MapList/MapLink 改为统一「重建 + 连续重编号」——JSON 覆盖层 id 仅作逻辑标识，写客户端时按 JSON id 升序压缩为连续 0..N-1（官方 type/path canvas 等字段按旧节点保留，位图尺寸未变的跳转仍跳过重编码；客户端有而 JSON 未列出的非墓碑节点原样保留追加尾部）。重新导入 WorldMap 后实测：MapList 0~25、MapLink 0~12 全连续，内容对位正确（701/702 → spot24/25、木牌 → link11、东方神州 → link12），wzcli verify 深度解析 OK，官方 0~10 linkImg 与全部 path 逐像素 0 差异（底图差异仅为美术改动本身）。8085 服务已重启。需重启游戏客户端生效。
+
+### 新增
+
+- **大地图区域保存/删除历史快照（可恢复）+ merge 区域删除官方点位/跳转（墓碑）**（`server.py` + `maps.js` + `maps.html`）：
+  - **历史快照**：每次「保存区域」「删除区域」前自动快照 `worldmaps/<名>.json` → `worldmaps/_history/<名>/<时间戳>[-deleted].json`，保留最近 30 份；新增 `GET /api/worldmap/history?name=`（列表）与 `POST /api/worldmap/history/restore`（恢复前对当前版再快照）。编辑面板新增「🕘 历史」按钮：列出快照时间/大小（删除前快照有标注），点击「恢复」回滚并重载区域 —— 误删的区域（如 WorldMap140）可从"删除前"快照找回。
+  - **merge 墓碑**：此前 merge 机制只能覆盖/新增官方点位与跳转，删掉入口后保存会被官方底层数据复活（如 WorldTour ↗ WorldMap140 删不掉）。现在编辑模式删除 merge 区域的官方点位/跳转时记录墓碑 id，保存时写入 `{"id": N, "deleted": true}`，加载合并时据此真正移除官方条目并把 `deletedLinkIds`/`deletedSpotIds` 透传前端随保存回写。注意：墓碑目前只作用于网页大地图显示；「导入客户端」的 img merge 尚不删除客户端 img 里的官方 MapLink/MapList 条目。
+
+- **编辑模式跳转元素缩放（左右上下拉伸）**（`maps.js` + `server.py`）：带贴图的跳转 (`img`) 新增 `sx`/`sy` 缩放系数。编辑模式选中后显示选框 + 8 个手柄（4 边 + 4 角），拖动手柄沿对应边自由拉伸（对侧固定），悬停显示方向光标；编辑表单新增「缩放X/缩放Y」数值框；命中矩形、悬停高亮、悬停提示均按缩放后尺寸计算，`origin` 锚点在拉伸左/上边时同步移动并与 `pos` 保持一致。保存区域时 `sx`/`sy` 写入 JSON（缺省 1 不落盘，服务端 `_wm_link_from_json` 校验 0.05~20）；「导入客户端」时把缩放烘焙成实际像素（`_wm_scaled_png` LANCZOS 重采样为 round(w·sx)×round(h·sy)，origin 不变），游戏内尺寸与网页一致，重导入幂等（目标尺寸已匹配则跳过重编码）。
+
+- **大地图「📥 导入客户端」**（`server.py` + `maps.js` + `wzcli.cs`）：把自定义大地图区域 (worldmaps/<名>.json) 一键写入客户端散装 img (`Data/Map/WorldMap/<名>.img`)。客户端已有同名官方 img → merge 模式原位修改（按 JSON 更新底图 BaseImg/0 像素与跳转：改 `linkMap`/`toolTip`/`origin`，位图尺寸未变的官方跳转跳过重编码，新 id 克隆现有结构追加）；无同名 img → 按 JSON `sourceMap` 指定的客户端模板 img 复制新建并按 JSON 重建 MapList/MapLink（保留官方点位的 path canvas）。结构编辑经 `wzimg.py` 解析-改写-自校验，像素经 wzcli (MapleLib) 编码写入：新增 `addcanvas-at` 命令支持任意深度 canvas 替换/插入（如 `MapLink/14/link/linkImg`）。首次导入备份 `.webbak`（永远保存官方原始版），任一步失败回滚到写入前字节并保证文件可解析。服务端与网页预览不受影响（大地图仅客户端渲染）。
+  - 端到端验证通过：真实导入 `WorldMap.img`（merge，重编码补全底图 + 木牌 link 14）与 `WorldMap144.img`（new，按 WorldMap140 模板新建）后，MapleLib 深度解析 OK；导出 PNG 与网页版素材逐像素一致（BaseImg / link14 / link13 / link0 / 144 底图均 identical）；img2xml 校验 link14（origin(-115,235)、linkMap=WorldMap144、toolTip=冒险岛）与 144 的 info.parentMap、6 点位、3 跳转全部正确；浏览器实测「导入客户端」按钮（自动确认弹窗）调用成功并提示「已导入客户端」，重导入幂等且像素不变。
+
+### 修复
+
+- **编辑模式点选被拖动逻辑吞掉（无法选中/切换目标，缩放手柄因此不出现）**（`maps.js`）：跳转元素可拖动后，按下即进入拖动状态，而 `pointerup` 只要处于拖动状态就提前返回——原地单击（未移动）也被当成"拖动结束"吞掉，永远走不到选中逻辑；且编辑模式拖动分支不设置 `worldDrag`，即便放行也会被 `if (!wd) return` 拦截。表现为：单击元素无任何反应、无法切换选中目标、带贴图跳转的缩放手柄永远不出现（上一条"可拖动修复"引入的回归）。改为：真实拖动结束 → 被拖元素自动成为选中项；原地点击 → 正常走落位/取消/选中逻辑。另新增 Esc 取消待放置与选中（此前只有 Delete/Backspace 删除）。
+
+- **编辑模式无法拖动带贴图的跳转元素（如「冒险岛」木牌入口）**（`maps.js`）：`pointerdown` 只在跳转带 `pos` 时才进入拖动，而带 `linkImg` 的跳转渲染位置由 `img.origin` 锚点决定，拖动只改 `pos`（渲染不读），表现为拖不动。改为 `pos` 与 `img.origin` 两种锚点都可按下拖动，拖动时同步 `img.origin = [-x, -y]` 并保持 `pos` 一致（保存区域时两者不冲突）。
+
+- **大地图根区域去掉「世界旅游」横幅与「克拉齐亚」淡色标签，缺口自动补全**（`server.py` + `worldmaps/`）：新增自定义区域 `merge` 机制 —— `worldmaps/WorldMap.json` 带 `"merge": true` 时与同名官方区域合并（官方底图/点位/跳转为底，JSON 的 base/spots/links 按 id 浅合并、新 id 追加），用于官方区域局部定制而不整份复制。本次用镜像克隆 + 边缘羽化把底图中「世界旅游」横幅 (310,7)-(408,58) 与「克拉齐亚」标签 (60,48)-(121,70) 抹除并补全背景，存为 `worldmaps/WorldMap_base.png` 经合并机制替换官方底图；不改动 WZ 数据。
+
+- **大地图「东方神州」默认不显示（仅悬停出现）**（`maps.js`）：`WorldMap.img` 底图未包含补丁新增的「东方神州」常态美术，横幅与大陆只存在于 `MapLink/13/link/linkImg`（悬停高亮图），而原先仅在悬停/选中时绘制 `linkImg`，导致默认只剩两个点位。改为加载区域时对比 `linkImg` 与底图，自动识别「底图缺失常态图」的跳转（深色文字/描边成片落在底图明亮背景上，占比 ≥7%，14 个跳转中仅命中 link 13），默认绘制降亮的常态版，悬停/选中时显示原高亮 `linkImg` 及 `toolTip ↗ linkMap` 提示；其余跳转仍保持底图常态 + 悬停高亮不变。
+
 - **图层跨层绘制顺序错误（tile/obj 交错层叠）**（`webmap.js`，脚本 `?v=78`）：原 `draw()` / `drawGamePreview()` / 小地图渲染均为 `drawBacks(0) → drawTiles() → drawObjs() → drawBacks(1)`，即先画完全部 0~7 层的地形再画全部物件。这会让低层 tile 盖住高层 obj（例如 670000200 中 layer 5 的草地矩形压在 layer 3/4 的棕榈树干上），视觉上层叠混乱，点选命中的也是视觉上被遮住的元素。
   - 改为统一 `drawMapObjects(respectVis)`：先按层 `0→7`，层内按 z 升序——obj 用条目 `z`（通常 7~11），tile 用 `Tile/*.img` 素材 `z`（通常 ≤0）+ 1000（使地板边缘压住装饰物底部），同 z 保持 WZ 原顺序。与客户端及 HaCreator/GM 客户端的层级规则一致；主视图仍尊重 tile/obj 显隐与 obj 层过滤，游戏视野/小地图全绘。
   - 像素验证（670000200 游戏截图 1920×1074，1.5× 缩放、相机左上角 `(-31.75,1634.125)`）：在 tile/obj 真实重叠区（43521 px），旧顺序 MAE **44.58**，按层+z 新顺序 **30.71**（降低 31%）；树干处异常亮绿矩形消失，与游戏截图一致。全区域 MAE 27.90 → 27.01。
   - 新增可选 URL 初始视角参数 `?vx=&vy=&vz=` 便于精确复现与定位坐标。
+
+### 新增
+
+- **大地图「冒险岛」木牌入口 + 自定义新区域 WorldMap144**（`maps.js` + `server.py` + `worldmaps/`）：
+  - 根大地图右上角的「冒险岛」木牌变为跨区域跳转入口（`MapLink 14`，贴图取自底图木牌裁剪 `worldmaps/maple_sign.png`）：悬停显示「冒险岛 ↗ WorldMap144」提示与金色边框，双击进入新区域 WorldMap144（右键返回，含于区域下拉框）。
+  - `WorldMap144.json`（自定义区域）：暂以世界旅游（WorldMap140）内容填充 —— 底图/点位/跳转贴图复制为 `worldmaps/WorldMap144_*.png`，后续可直接在编辑模式改造成自己的新大地图。
+  - 自定义跳转支持 `img` 贴图（url/w/h/origin），保存接口按原样保留（`_wm_link_from_json`）；前端 `linkAt` 命中测试改为按矩形面积从小到大匹配，重叠时小命中区优先（木牌入口叠在武侠桃园大矩形之上也能正确命中）。
+  - `maps.js` 增加只读调试钩子 `window.__WM`（S / wScreen / s2w / linkAt / loadWorld / locateMap），供自动化验证坐标与命中。
+  - 端到端验证：无头 Chrome 实测默认显示、木牌悬停提示、双击进入 WorldMap144（6 点位/3 跳转）、世界旅游/克拉齐亚小岛与武侠桃园等原有跳转命中全部正确；「保存区域」回读 merge 标记与木牌贴图不丢失。
 
 - **折叠面板标题行错位（前端显示）**（`webmap.js`，脚本 `?v=76`）：「中心锚点」「背景层」两个面板在 HTML 中已自带 `.sect-h`（含自定义 `.sect-info` 显示坐标/层数），但 `initSections()` 仍按旧模板二次包装，把 `<h3>` 从原行搬走并另建一个位于面板底部的标题行，导致顶部只剩一个空箭头、标题跑到页面下方。改为检测 `:scope > .sect-h` 时只接管折叠状态与点击，不再搬运节点；其余面板仍走原自动包装逻辑。
 

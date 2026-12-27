@@ -1,5 +1,6 @@
 // wzcli.cs - MapleStory WZ/IMG CLI 工具
 // 引用 MapleLib.dll (net48, 出自 HaSuite) 编译:
+//   [.NET Framework 自带编译器] 在 Framework64\v4.0.30319 目录下:
 //   csc.exe /r:MapleLib.dll /out:wzcli.exe wzcli.cs
 // 命令:
 //   wzcli listwz <List.wz>                    解密列出 List.wz 全部条目
@@ -37,6 +38,7 @@ public static class WzCli
                 case "exportpng": return CmdExportPng(args[1], args[2]);
                 case "addpiece": return CmdAddPiece(args);
                 case "addcanvas": return CmdAddCanvas(args);
+                case "addcanvas-at": return CmdAddCanvasAt(args);
                 case "replacepng": return CmdReplacePng(args);
                 default: Usage(); return 2;
             }
@@ -62,6 +64,7 @@ public static class WzCli
         Console.WriteLine("  exportpng <img> <outDir>          导出 img 全部 canvas 为 PNG + manifest.json");
         Console.WriteLine("  addpiece <objImg> <l0> <l1> <png...>   追加自定义 piece (root/l0/l1/<n>/0, 每张 PNG=独立单帧 obj)");
         Console.WriteLine("  addcanvas <img> <parent> <name> <png>   替换/插入 canvas 节点 (如 miniMap/canvas)");
+        Console.WriteLine("  addcanvas-at <img> <path> <png> <ox> <oy> [z]  深路径 canvas 替换/插入 (如 MapLink/14/link/linkImg), 中间 imgdir 自动创建");
         Console.WriteLine("  replacepng <objImg> <l0> <l1> <piece> <png>  替换 piece 像素");
     }
 
@@ -138,6 +141,62 @@ public static class WzCli
             parent.WzProperties.Add(cp);
             SaveLooseImg(img, imgPath);
             Console.WriteLine("CANVAS-OK " + parentName + "/" + nodeName);
+        }
+        return 0;
+    }
+
+    static int CmdAddCanvasAt(string[] args)
+    {
+        // addcanvas-at <img> <path/to/canvas> <png> <originX> <originY> [z]
+        // 深路径 canvas 替换/插入: 中间 imgdir 不存在则自动创建; 替换时重建 origin/z 子节点
+        if (args.Length < 7) { Console.WriteLine("参数不足"); return 2; }
+        string imgPath = args[1];
+        string[] segs = args[2].Split('/');
+        string pngPath = args[3];
+        int ox, oy, z;
+        if (!int.TryParse(args[4], out ox) || !int.TryParse(args[5], out oy) ||
+            !int.TryParse(args.Length > 6 ? args[6] : "0", out z))
+        { Console.WriteLine("参数应为整数"); return 2; }
+        foreach (string s in segs)
+            if (s.Length == 0 || s != s.Trim()) { Console.WriteLine("非法路径段: " + s); return 2; }
+        byte[] imgBytes = File.ReadAllBytes(imgPath);
+        using (WzImage img = OpenImgBytes(imgBytes))
+        {
+            img.ParseEverything = true;
+            IList<WzImageProperty> cur = img.WzProperties;
+            for (int i = 0; i < segs.Length - 1; i++)
+            {
+                WzImageProperty next = FindChildIn(cur, segs[i]);
+                if (next == null)
+                {
+                    next = new WzSubProperty(segs[i]);
+                    cur.Add(next);
+                }
+                if (next.WzProperties == null)
+                { Console.WriteLine("节点 " + segs[i] + " 不支持子属性: " + next.GetType().Name); return 2; }
+                cur = next.WzProperties;
+            }
+            string nodeName = segs[segs.Length - 1];
+            WzImageProperty oldNode = FindChildIn(cur, nodeName);
+            if (oldNode != null) cur.Remove(oldNode);
+            WzCanvasProperty cp = MakeCanvas(pngPath);
+            cp.Name = nodeName;
+            foreach (WzImageProperty c in cp.WzProperties)
+            {
+                if (c.Name == "origin" && c is WzVectorProperty)
+                {
+                    WzVectorProperty v = (WzVectorProperty)c;
+                    v.X = new WzIntProperty("x", ox);
+                    v.Y = new WzIntProperty("y", oy);
+                }
+                else if (c.Name == "z" && c is WzIntProperty)
+                {
+                    ((WzIntProperty)c).Value = z;
+                }
+            }
+            cur.Add(cp);
+            SaveLooseImg(img, imgPath);
+            Console.WriteLine("CANVAS-AT-OK " + args[2] + " " + ox + "," + oy + " z=" + z);
         }
         return 0;
     }

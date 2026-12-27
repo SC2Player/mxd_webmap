@@ -160,6 +160,11 @@
         <div class="btnrow">
           <button id="btnWorldEdit" class="gray">✏ 进入编辑</button>
           <button id="btnWorldSave" class="green" disabled>保存区域</button>
+          <button id="btnWorldHistory" class="gray" disabled title="查看/恢复本区域的保存历史快照 (每次保存/删除自动生成)">🕘 历史</button>
+        </div>
+        <div class="btnrow" style="margin-top:6px">
+          <button id="btnWorldImport" class="green" title="把当前自定义区域写入游戏客户端 Data/Map/WorldMap/<名>.img (底图+点位+跳转, 首次自动备份 .webbak)">📥 导入客户端</button>
+          <button id="btnWorldImportNoBase" class="gray" title="只写点位 (MapList) 与跳转 (MapLink), 不替换客户端已有底图 BaseImg — 适合客户端底图已就位、只调整点位跳转时">仅点位/跳转</button>
         </div>
         <div class="btnrow" style="margin-top:6px">
           <button id="btnAddSpot" class="chip">＋点位</button>
@@ -168,10 +173,14 @@
         </div>
         <div class="row" style="margin-top:6px"><label>底图</label>
           <input type="file" id="worldBaseFile" accept="image/png,image/jpeg" style="display:none">
+          <input type="file" id="worldLinkFile" accept="image/png,image/jpeg" style="display:none">
           <button id="btnWorldBase" class="gray" style="flex:1">上传自定义底图</button>
         </div>
+        <div class="row" style="margin-top:6px"><label>Link 图</label>
+          <button id="btnWorldLinkImg" class="gray" style="flex:1" title="上传小型跳转贴图 (linkImg, 像东方神州横幅那样的 link): 已选中跳转时替换其贴图, 否则自动新建一个带贴图的跳转; 拖动摆放后在表单「目标区域」填关联, 保存后可导入客户端">上传 Link 图</button>
+        </div>
         <div id="worldEditForm" style="margin-top:6px"></div>
-        <div class="hint">编辑模式: 单击选中点位/跳转并拖动调整位置，画布空白处点击可放置待添加元素，Delete 删除选中项。官方区域保存时会提示另起自定义名；自定义区域存于 worldmaps/ 目录，不改动 WZ 数据。</div>
+        <div class="hint">编辑模式: 单击选中点位/跳转并拖动调整位置，画布空白处点击可放置待添加元素，Delete 删除选中项。官方区域保存时会提示另起自定义名；自定义区域存于 worldmaps/ 目录，默认不改动 WZ 数据；点「📥 导入客户端」才把当前区域写入客户端 Data/Map/WorldMap/（网页预览与服务端均不受影响）。</div>
       </div>
       <h3>当前点位</h3>
       <div class="card" id="spotInfo">点击地图上的点位查看所含地图编号</div>
@@ -204,7 +213,7 @@ my = (wy - centerY) * scale + canvasH / 2
         <tr><td><code>BaseImg/0</code></td><td>区域底图 canvas + <code>origin</code></td><td>左上角 = 区域中心 − origin</td></tr>
         <tr><td><code>MapList/i/spot</code></td><td>地图点位（相对底图中心）+ <code>mapNo/*</code> 地图编号</td><td>点位 = 区域中心 + spot</td></tr>
         <tr><td><code>MapList/i/path</code></td><td>点位之间的路线 canvas</td><td>随 spot 一起绘制</td></tr>
-        <tr><td><code>MapLink/i/link/linkImg</code></td><td>跨区域跳转图标 + <code>linkMap</code> 目标区域</td><td>左上角 = 区域中心 + origin</td></tr>
+        <tr><td><code>MapLink/i/link/linkImg</code></td><td>跨区域跳转图标 + <code>linkMap</code> 目标区域</td><td>左上角 = 区域中心 − origin</td></tr>
       </table>
       <p><code>type</code> 区分点位：0=城镇、1=普通地图、2=带 <code>title</code> 的副本组、3=总览区域/特殊点。
          当前所在地图可通过 <code>/api/worldmap/find?map=&lt;id&gt;</code> 反查到区域与点位。</p>
@@ -217,6 +226,6 @@ my = (wy - centerY) * scale + canvasH / 2
   </section>
 </main>
 <div id="toast"></div>
-<script src="maps.js"></script>
+<script src="maps.js?v=5"></script>
 </body>
 </html>
