@@ -4,11 +4,11 @@
 // 图层: 背景/地板/贴图/前景/生命/绳梯立足点/传送门 — 渲染顺序固定, 激活层决定拾取/放置/工具
 // 背景: 屏幕锚点 + rx/ry 视差 (sx = x - view.x*rx/100), ani=0 用静态 back/no, ani>0 用 ani 组
 const $s = id => document.getElementById(id);
-const cv = $s("cv"), ctx = cv.getContext("2d");
+let cv = $s("cv"), ctx = cv.getContext("2d");   // let: 生成小地图时临时换到离屏画布
 
 // ---------- 全局状态 ----------
 let MAP = null;
-let currentMap = localStorage.getItem("bd_map") || "100010000";
+let currentMap = new URLSearchParams(location.search).get("map") || localStorage.getItem("bd_map") || "100010000";
 let mapEditable = true;
 let SPRITES = {};            // {set: {key: {png, origin, z, delay?}}}
 let IMG = {};                // {set/key: Image}
@@ -344,6 +344,8 @@ async function load() {
     if (!mapRes.ok) throw new Error("map http " + mapRes.status);
     if (!manRes.ok) throw new Error("manifests http " + manRes.status);
     MAP = await mapRes.json(); SPRITES = await manRes.json();
+    // 服务端随图下发的精灵集 (Tile/Back/Mob/Npc 按需自动导出) 合并进 SPRITES, 首次加载即可渲染
+    if (MAP.sprites) for (const [k, m] of Object.entries(MAP.sprites)) SPRITES[k] = m;
     normalizeObjL2();   // 旧版编辑器写出的 l2="0/0" 等 (含帧号) 归一回单段, 避免进图崩 0x80004003
     mapEditable = MAP.editable !== false;
     updateMapBadge();
@@ -353,6 +355,7 @@ async function load() {
       if (cr && cr.w > 0 && cr.h > 0) { previewRes = { w: +cr.w, h: +cr.h }; syncResSelect(); }
     } catch (e) { /* 后端旧版无此接口时沿用 1280x720 */ }
     computeMapCenter();
+    loadHiddenBack(); renderBackLayerPanel();
     // 初始视角: 出生点 (第一个 sp 传送门) 优先, 否则取景范围左上; 并夹紧到游戏相机范围
     const sp = (MAP.sections.portal ? MAP.sections.portal.children : []).find(e => String(fields(e).pt) === "0");
     if (sp) {
@@ -362,6 +365,11 @@ async function load() {
     } else { view.x = MAP_VR.left; view.y = MAP_VR.top; }
     view.x = Math.max(MAP_VR.left, Math.min(view.x, MAP_VR.right - cv.width / view.z));
     view.y = Math.max(MAP_VR.top, Math.min(view.y, MAP_VR.bottom - cv.height / view.z));
+    // URL 可选初始视角 ?vx=400&vy=1900&vz=1.5 (便于精确复现/定位坐标)
+    const qs = new URLSearchParams(location.search);
+    if (qs.has("vz")) view.z = Math.max(0.15, Math.min(4, +qs.get("vz") || view.z));
+    if (qs.has("vx")) view.x = +qs.get("vx") || 0;
+    if (qs.has("vy")) view.y = +qs.get("vy") || 0;
     setStatus("MAP=" + MAP.layers.length + " 层, 精灵集=" + Object.keys(SPRITES).length + " — 加载图片...");
     initLayerSystem();
     refreshBgmUI();
@@ -436,14 +444,14 @@ function draw() {
   RCAM = { x: view.x, y: view.y, z: view.z, rec: true };
   DRAWS = { obj: [], tile: [], life: [], portal: [], back: [] };
   if (isVis("back")) drawBacks(0);
-  if (isVis("tile")) drawTiles();
-  if (isVis("obj")) drawObjs();
+  drawMapObjects(true);
   if (isVis("front")) drawBacks(1);
   if (isVis("life")) drawLife();
   if (isVis("portal")) drawPortals();
   if (isVis("guide")) drawGuide();
   drawRectSel(); drawSelBox();
   if (previewOn) drawGamePreview();
+  if (showCenterAnchor) drawCenterAnchor();
   const lay = getLayer(activeLayer);
   ctx.fillStyle = "rgba(0,0,0,.55)"; ctx.fillRect(8, cv.height - 26, 430, 20);
   ctx.fillStyle = "#cfe6ff"; ctx.font = "12px monospace";
@@ -492,8 +500,7 @@ function drawGamePreview() {
   sg.addColorStop(0, "#7cc0f0"); sg.addColorStop(1, "#bfe3ff");
   ctx.fillStyle = sg; ctx.fillRect(0, 0, PV.w, PV.h);
   drawBacks(0);
-  drawTiles();
-  drawObjs();
+  drawMapObjects(false);
   drawBacks(1);
   drawLife();
   drawPortals();
@@ -507,19 +514,96 @@ function drawGamePreview() {
   ctx.fillStyle = "rgba(0,0,0,.55)"; ctx.fillRect(fx + 8, fy + 8, ctx.measureText(label).width + 18, 20);
   ctx.fillStyle = "#ffe9b0"; ctx.font = "12px monospace";
   ctx.fillText(label, fx + 14, fy + 22);
+  if (showCenterAnchor) {
+    // 游戏视野内的视差中心投影 (世界坐标 → 预览屏幕坐标)
+    const cx = (MAP_CENTER.x - camX) * scale + fx, cy = (MAP_CENTER.y - camY) * scale + fy;
+    if (cx >= fx && cx <= fx + fw && cy >= fy && cy <= fy + fh) {
+      ctx.save();
+      ctx.strokeStyle = "#ff5fa8"; ctx.lineWidth = 1.5; ctx.setLineDash([4, 3]);
+      ctx.beginPath(); ctx.moveTo(cx - 9, cy); ctx.lineTo(cx + 9, cy); ctx.moveTo(cx, cy - 9); ctx.lineTo(cx, cy + 9); ctx.stroke();
+      ctx.setLineDash([]); ctx.beginPath(); ctx.arc(cx, cy, 4, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = "#ff5fa8"; ctx.font = "11px monospace";
+      ctx.fillText("视差中心", cx + 7, cy - 6);
+      ctx.restore();
+    }
+  }
 }
 
-// 背景渲染: 屏幕锚点 + rx/ry 视差, type 决定平铺轴
-//  type 0=横平铺(rx) 1=横+纵平铺 2=纵平铺 3=屏幕横平铺(无视差,天幕) 4=单张 5=横平铺(同0)
+// 中心锚点: 固定在世界坐标 MAP_CENTER 的十字基准, 便于定位所有元素 (仅界面辅助, 不写入 WZ)
+function drawCenterAnchor() {
+  const [cx, cy] = W2S(MAP_CENTER.x, MAP_CENTER.y);
+  const W = cv.width, H = cv.height;
+  ctx.save();
+  ctx.strokeStyle = "rgba(255,95,168,.55)"; ctx.lineWidth = 1; ctx.setLineDash([6, 5]);
+  ctx.beginPath(); ctx.moveTo(cx, 0); ctx.lineTo(cx, H); ctx.moveTo(0, cy); ctx.lineTo(W, cy); ctx.stroke();
+  ctx.setLineDash([]);
+  const mx = Math.max(12, Math.min(W - 12, cx)), my = Math.max(12, Math.min(H - 12, cy));
+  const off = cx < 0 || cx > W || cy < 0 || cy > H;
+  const arrow = off ? (cx < 0 ? (cy < 0 ? "↖" : cy > H ? "↙" : "←") : cx > W ? (cy < 0 ? "↗" : cy > H ? "↘" : "→") : (cy < 0 ? "↑" : "↓")) : "";
+  ctx.strokeStyle = "#ff5fa8"; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.arc(mx, my, 8, 0, Math.PI * 2); ctx.stroke();
+  ctx.beginPath(); ctx.arc(mx, my, 2.5, 0, Math.PI * 2); ctx.fillStyle = "#ff5fa8"; ctx.fill();
+  ctx.beginPath(); ctx.moveTo(mx - 15, my); ctx.lineTo(mx - 10, my); ctx.moveTo(mx + 10, my); ctx.lineTo(mx + 15, my);
+  ctx.moveTo(mx, my - 15); ctx.lineTo(mx, my - 10); ctx.moveTo(mx, my + 10); ctx.lineTo(mx, my + 15); ctx.stroke();
+  const txt = (arrow ? arrow + " " : "") + "中心锚点 (" + MAP_CENTER.x + ", " + MAP_CENTER.y + ")";
+  ctx.font = "11px monospace";
+  const tw = ctx.measureText(txt).width + 10;
+  const lx = mx + 12 + tw > W ? mx - tw - 12 : mx + 12;
+  const ly = my + 20 > H ? my - 10 : my + 18;
+  ctx.fillStyle = "rgba(20,16,26,.75)"; ctx.fillRect(lx, ly, tw, 16);
+  ctx.fillStyle = "#ffb4d6"; ctx.fillText(txt, lx + 5, ly + 12);
+  ctx.restore();
+}
+
+// 背景渲染: 屏幕锚点 + rx/ry 视差, type 决定平铺轴 (与 MapleLib BackgroundType 一致)
+//  type 0=单张 1=横平铺 2=纵平铺 3=双轴平铺 4=横滚动+横平铺 5=纵滚动+纵平铺 6/7=滚动+双轴平铺
 //  ani=0 → 静态 back/<no>; ani>0 → 动画组 ani/<ani-1>; a=透明度 f=翻转 cx/cy=平铺间距
+// 背景层显隐 (仅主视图 UI 辅助, 按地图持久化; 游戏视野预览始终渲染全部层以还原客户端)
+let hiddenBack = new Set();
+function hiddenBackKey() { return "bd_hidden_back_" + currentMap; }
+function loadHiddenBack() {
+  hiddenBack = new Set();
+  try {
+    const v = localStorage.getItem(hiddenBackKey());
+    if (v) for (const s of v.split(",")) if (s !== "") hiddenBack.add(+s);
+  } catch (e) { /* ignore */ }
+}
+function saveHiddenBack() {
+  try { localStorage.setItem(hiddenBackKey(), [...hiddenBack].join(",")); } catch (e) { /* ignore */ }
+}
+function renderBackLayerPanel() {
+  const wrap = $s("backLayerList"), info = $s("backLayerInfo");
+  const back = MAP && MAP.sections && MAP.sections.back;
+  if (!wrap || !back) return;
+  wrap.innerHTML = "";
+  back.children.forEach((e, idx) => {
+    const f = fields(e);
+    const off = hiddenBack.has(idx);
+    const row = document.createElement("div");
+    row.className = "drow";
+    row.style.cssText = "cursor:pointer;font:11px/1.3 monospace;" + (off ? "opacity:.45" : "");
+    const tag = (f.bS || "?") + "/" + (f.no ?? "?");
+    const meta = "r(" + (f.rx || 0) + "," + (f.ry || 0) + ") t" + (f.type || 0) + (String(f.front) === "1" ? " 前" : "");
+    row.innerHTML = '<span style="width:14px;text-align:center">' + (off ? "○" : "●") +
+      '</span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + tag + " " + meta + '">' +
+      idx + ". " + tag + ' <span class="hint">' + meta + "</span></span>";
+    row.onclick = () => {
+      if (hiddenBack.has(idx)) hiddenBack.delete(idx); else hiddenBack.add(idx);
+      saveHiddenBack(); renderBackLayerPanel(); draw();
+    };
+    wrap.appendChild(row);
+  });
+  if (info) info.textContent = back.children.length + " 层 · 隐藏 " + hiddenBack.size;
+}
 function drawBacks(front) {
   const back = MAP.sections && MAP.sections.back; if (!back) return;
-  for (const e of back.children) {
+  back.children.forEach((e, idx) => {
     const f = fields(e);
-    if ((String(f.front) === "1") !== (front === 1)) continue;
-    if (f.bS === undefined) continue;
+    if ((String(f.front) === "1") !== (front === 1)) return;
+    if (f.bS === undefined) return;
+    if (!PV && hiddenBack.has(idx)) return;   // 主视图可逐层隐藏; 游戏视野永远全绘
     drawOneBack(e, f, front);
-  }
+  });
 }
 // 背景渲染: v83 客户端 draw_layer 逆向公式 (HaCreator/MapleLib 源码核对)
 //  X = rx*(camX-地图中心+400)/100 + (x-origin.x) + 400    [屏幕空间, 视口基准 800x600]
@@ -530,12 +614,40 @@ const GAME_HALF_W = 400, GAME_HALF_H = 300;
 let MAP_CENTER = { x: 0, y: 0 };
 // 地图取景范围 (客户端相机夹紧区间, miniMap 世界矩形): 相机永远不能出这个范围
 let MAP_VR = { left: 0, top: 0, right: 4000, bottom: 1500 };
-let previewOn = false;
+// 主视图背景的世界锚定相机 (取景范围中心对应的游戏相机左上角): 让主视图背景与游戏视野一致, 且中键拖动时仍固定于世界
+let ANCHOR_CAM = { x: 0, y: 0 };
+let CENTER_SOURCE = "legacy";   // "vr" | "legacy" | "manual"
+let showCenterAnchor = localStorage.getItem("bd_show_center") !== "0";
+let centerPickMode = false;
+let previewOn = new URLSearchParams(location.search).get("preview") === "1";
 let previewRes = { w: 1280, h: 720 };   // 默认对齐客户端 config.ini (加载时用 /api/client_res 覆盖)
 let previewPos = null;   // 取景框左上角 (屏幕px); null = 画布居中
+function centerOverrideKey(mapId) { return "bd_center_" + mapId; }
+function getCenterOverride() {
+  try {
+    const v = localStorage.getItem(centerOverrideKey(currentMap));
+    if (!v) return null;
+    const p = v.split(",").map(Number);
+    return p.length === 2 && p.every(Number.isFinite) ? { x: p[0], y: p[1] } : null;
+  } catch (e) { return null; }
+}
+function setCenterOverride(x, y) {
+  if (x === null || y === null) localStorage.removeItem(centerOverrideKey(currentMap));
+  else localStorage.setItem(centerOverrideKey(currentMap), Math.round(x) + "," + Math.round(y));
+  computeMapCenter();
+  draw();
+  refreshCenterUI();
+}
 function computeMapCenter() {
   // 相机取景范围 = 客户端读取的地图 info VR 字段 (VRLeft/VRTop/VRRight/VRBottom);
-  // 缺失/非法时退回立足点包围盒, 再退回 obj/tile 内容包围盒。MAP_CENTER (背景视差中心) 取 miniMap。
+  // 缺失/非法时退回立足点包围盒, 再退回 obj/tile 内容包围盒 (仅用于编辑器取景/相机夹紧)。
+  // MAP_CENTER (背景视差中心) 与 MAP_VR 分离:
+  //   - 有 VR → 取 VR 中心 (与官方新图一致, miniMap.centerX/Y 通常也等于它)
+  //   - 无 VR (老式地图, 如 670000200) → (0,0): v83 客户端 info 读不到 VR 时视差中心默认为原点。
+  //     绝不能用 miniMap.centerX/centerY (该图 -928 已失效) 或立足点包围盒中心 (1817) 替代:
+  //     用 670000200 的游戏截图按 1.5x 反推相机 (608,1994) 逐像素标定, 森林带在 (0,0) 误差 19.7,
+  //     (630,1817) 会因 ry*误差 把松林/田野/海面带整体上移数百像素形成悬浮带与假海面。
+  //   - 用户可在「中心锚点」面板手动锚定覆盖, 便于逐元素定位。
   let minX = 1e15, minY = 1e15, maxX = -1e15, maxY = -1e15, any = false;
   walkFhNodes((node, list, f) => {
     any = true;
@@ -555,17 +667,32 @@ function computeMapCenter() {
   const info = MAP.sections && MAP.sections.info;
   const iv = n => { for (const c of (info ? info.children || [] : [])) if (c.name === n) return +c.value; return NaN; };
   const vrl = iv("VRLeft"), vrt = iv("VRTop"), vrr = iv("VRRight"), vrb = iv("VRBottom");
-  if ([vrl, vrt, vrr, vrb].every(Number.isFinite) && vrr > vrl && vrb > vrt)
-    MAP_VR = { left: vrl, top: vrt, right: vrr, bottom: vrb };
-  const mm = MAP.sections && MAP.sections.miniMap;
-  const gf = n => { for (const c of (mm ? mm.children : [])) if (c.name === n) return +c.value; return NaN; };
-  const w = gf("width"), h = gf("height");
-  if (!isNaN(w) && !isNaN(h) && w > 0 && h > 0) {
-    const cx = gf("centerX"), cy = gf("centerY");
-    MAP_CENTER = { x: isNaN(cx) ? w / 2 : cx, y: isNaN(cy) ? h / 2 : cy };
-  } else {
-    MAP_CENTER = { x: Math.round((minX + maxX) / 2), y: Math.round((minY + maxY) / 2) };
-  }
+  const hasVR = [vrl, vrt, vrr, vrb].every(Number.isFinite) && vrr > vrl && vrb > vrt;
+  if (hasVR) MAP_VR = { left: vrl, top: vrt, right: vrr, bottom: vrb };
+  const ov = getCenterOverride();
+  if (ov) { MAP_CENTER = ov; CENTER_SOURCE = "manual"; }
+  else if (hasVR) { MAP_CENTER = { x: Math.round((vrl + vrr) / 2), y: Math.round((vrt + vrb) / 2) }; CENTER_SOURCE = "vr"; }
+  else { MAP_CENTER = { x: 0, y: 0 }; CENTER_SOURCE = "legacy"; }
+  // 主视图锚定相机: 取景范围内可容纳当前分辨率的相机中心 (默认居中), 换算成相机左上角
+  const halfW = previewRes.w / 2, halfH = previewRes.h / 2;
+  const clampCam = (c, lo, hi) => lo > hi ? (lo + hi) / 2 : Math.max(lo, Math.min(c, hi));
+  const anchorCx = clampCam(MAP_CENTER.x, MAP_VR.left + halfW, MAP_VR.right - halfW);
+  const anchorCy = clampCam(MAP_CENTER.y, MAP_VR.top + halfH, MAP_VR.bottom - halfH);
+  ANCHOR_CAM = { x: anchorCx - halfW, y: anchorCy - halfH };
+  refreshCenterUI();
+}
+function refreshCenterUI() {
+  const xi = $s("centerX"), yi = $s("centerY"), info = $s("centerInfo"), hint = $s("centerHint");
+  if (!xi || !yi) return;
+  xi.value = MAP_CENTER.x; yi.value = MAP_CENTER.y;
+  const src = CENTER_SOURCE === "vr" ? "info VR 中心" : CENTER_SOURCE === "manual" ? "手动锚定" : "旧图默认 (0,0)";
+  if (info) info.textContent = "(" + MAP_CENTER.x + ", " + MAP_CENTER.y + ") · " + src;
+  if (hint) hint.textContent = "当前视差中心 " + src +
+    "；十字锚点固定在世界坐标 (" + MAP_CENTER.x + ", " + MAP_CENTER.y + ")，可作为所有元素的定位基准。点「画布点选」后点击画布重新锚定（仅本机界面，不修改 WZ）。";
+  const tb = $s("btnCenterToggle");
+  if (tb) { tb.textContent = showCenterAnchor ? "显示锚点 ✓" : "显示锚点"; tb.className = showCenterAnchor ? "on" : "off"; }
+  const pb = $s("btnCenterPick");
+  if (pb) { pb.textContent = centerPickMode ? "🎯 点击画布..." : "🎯 画布点选"; pb.className = centerPickMode ? "green" : "gray"; }
 }
 // 预览分辨率下拉同步 (客户端分辨率可能不在预设列表里 → 动态加一项)
 function syncResSelect() {
@@ -622,8 +749,10 @@ function drawOneBack(e, f, front) {
     z = 1; coverX0 = 0; coverY0 = 0; coverW = PV.w; coverH = PV.h;
     toScreen = (x, y) => [x, y];
   } else {
-    baseX = rx * (0 - MAP_CENTER.x + halfW) / 100 + fx + halfW;
-    baseY = ry * (0 - MAP_CENTER.y + halfH) / 100 + fy + halfH;
+    // 主视图: 世界锚定在 ANCHOR_CAM 对应的游戏相机下 (背景屏幕坐标 + 相机左上角 = 世界坐标),
+    // 再经 W2S 跟随编辑相机平移/缩放 → 中键拖动时一起动, 且与游戏视野背景位置一致
+    baseX = ANCHOR_CAM.x + rx * (ANCHOR_CAM.x - MAP_CENTER.x + halfW) / 100 + fx + halfW;
+    baseY = ANCHOR_CAM.y + ry * (ANCHOR_CAM.y - MAP_CENTER.y + halfH) / 100 + fy + halfH;
     z = view.z; coverX0 = view.x; coverY0 = view.y;
     coverW = cv.width / z; coverH = cv.height / z;
     toScreen = W2S;
@@ -631,11 +760,13 @@ function drawOneBack(e, f, front) {
   ctx.save();
   ctx.globalAlpha = alpha;
   const blit = (ux, uy) => {
+    // 注意: 必须用分数坐标绘制。若对 sx/sy 取整而 dw=w*z 是分数 (缩放≠整数倍),
+    // 相邻平铺拷贝之间会留 0.2~0.4px 缝隙露出画布底色 → 整屏出现等间距竖/横细线。
+    // 分数坐标下相邻拷贝共享精确边界 (sxp_k + w*z == sxp_{k+1}), 无缝。
     const [sxp, syp] = toScreen(ux, uy);
-    const sx = Math.round(sxp), sy = Math.round(syp);
     const dw = w * z, dh = h * z;
-    if (flip) { ctx.save(); ctx.translate(sx + dw, sy); ctx.scale(-1, 1); ctx.drawImage(im, 0, 0, dw, dh); ctx.restore(); }
-    else ctx.drawImage(im, sx, sy, dw, dh);
+    if (flip) { ctx.save(); ctx.translate(sxp + dw, syp); ctx.scale(-1, 1); ctx.drawImage(im, 0, 0, dw, dh); ctx.restore(); }
+    else ctx.drawImage(im, sxp, syp, dw, dh);
   };
   const mod = (v, m2) => ((v % m2) + m2) % m2;
   const drawHCopies = (x0, y0) => {
@@ -685,27 +816,6 @@ function ensureSpriteSetLoaded(kind) {
     IMG[key] = im;
   }
 }
-function drawTiles() {
-  for (const lay of MAP.layers) {
-    const tile = lay.tile; if (!tile) continue;
-    const info = lay.info && lay.info.children ? lay.info.children.find(c => c.name === "tS") : null;
-    const ts = info ? info.value : null; if (!ts) continue;
-    const kind = "Tile_" + ts;
-    ensureSpriteSetLoaded(kind);
-    for (const e of tile.children) {
-      const f = fields(e);
-      const rec = spriteFor(kind, ts + "/" + f.u + "/" + f.no);
-      if (!rec) continue;
-      const im = IMG[kind + "/" + rec.png.replace(".png", "")];
-      if (!drawable(im)) continue;
-      const ox = rec.origin ? rec.origin[0] : 0, oy = rec.origin ? rec.origin[1] : 0;
-      const [sx, sy] = W2SC(f.x - ox, f.y - oy);
-      ctx.drawImage(im, sx, sy, im.naturalWidth * RCAM.z, im.naturalHeight * RCAM.z);
-      if (RCAM.rec) DRAWS.tile.push({ entry: e, list: tile.children, layer: lay, x: f.x - ox, y: f.y - oy, w: im.naturalWidth, h: im.naturalHeight });
-    }
-  }
-}
-
 function objFramesFor(kind, base) {
   const m = SPRITES[kind]; if (!m) return null;
   const frames = [];
@@ -716,35 +826,63 @@ function objFramesFor(kind, base) {
   }
   return frames.length > 1 ? frames : null;
 }
-function drawObjs() {
+// 客户端层叠顺序: back(front=0) → 层 0..7 (层内按 z) → back(front=1) → life → portal
+// 关键: 必须按层交错绘制 tile 与 obj, 不能先画完所有 tile 再画所有 obj — 否则低层地形会盖住高层物件。
+// 层内 z: obj 用条目 z (通常 7..11); tile 用 Tile/*.img 素材 z (通常 ≤0) + 1000,
+// 使地板边缘压住装饰物底部 (与客户端及 HaCreator/GM 客户端一致)。
+function drawMapObjects(respectVis) {
+  const showTile = !respectVis || isVis("tile");
+  const showObj = !respectVis || isVis("obj");
+  if (!showTile && !showObj) return;
+  const items = [];
   for (const lay of MAP.layers) {
-    if (!objLayerShown(lay.name)) continue;
-    const o = lay.obj; if (!o) continue;
-    for (const e of o.children) {
-      const f = fields(e);
-      const kind = "Obj_" + f.oS;
-      const base = f.oS + "/" + f.l0 + "/" + f.l1 + "/" + f.l2;
-      const animFrames = objFramesFor(kind, base);
-      let rec, im;
-      if (animFrames) {
-        rec = animFrames[animFrameIndex(animFrames.map(r => r.delay || ANIM_DEFAULT_MS))];
-        im = IMG[kind + "/" + rec.png.replace(".png", "")];
-      } else {
-        rec = spriteFor(kind, base);
-        if (!rec) continue;
-        im = IMG[kind + "/" + rec.png.replace(".png", "")];
+    const li = +lay.name || 0;
+    let idx = 0;
+    if (showTile && lay.tile) {
+      const info = lay.info && lay.info.children ? lay.info.children.find(c => c.name === "tS") : null;
+      const ts = info ? info.value : null;
+      if (ts) {
+        const kind = "Tile_" + ts;
+        ensureSpriteSetLoaded(kind);
+        for (const e of lay.tile.children) {
+          const f = fields(e);
+          const rec = spriteFor(kind, ts + "/" + f.u + "/" + f.no);
+          if (rec) {
+            const im = IMG[kind + "/" + rec.png.replace(".png", "")];
+            if (drawable(im)) items.push({ li, z: (+rec.z || 0) + 1000, seq: idx++, kind: "tile", lay, list: lay.tile.children, e, f, rec, im, scf: 1 });
+          }
+        }
       }
-      if (!drawable(im)) continue;
-      const scf = scVal(e) / 100;
-      const ox = (rec.origin ? rec.origin[0] : 0) * scf, oy = (rec.origin ? rec.origin[1] : 0) * scf;
-      const w = im.naturalWidth * scf, h = im.naturalHeight * scf;
-      const [sx, sy] = W2SC(f.x - ox, f.y - oy);
-      if (f.f) {
-        ctx.save(); ctx.translate(sx + w * RCAM.z, sy); ctx.scale(-RCAM.z, RCAM.z);
-        ctx.drawImage(im, 0, 0, w, h); ctx.restore();
-      } else ctx.drawImage(im, sx, sy, w * RCAM.z, h * RCAM.z);
-      if (RCAM.rec) DRAWS.obj.push({ entry: e, list: o.children, layer: lay, x: f.x - ox, y: f.y - oy, w, h });
     }
+    if (showObj && objLayerShown(lay.name) && lay.obj) {
+      for (const e of lay.obj.children) {
+        const f = fields(e);
+        const kind = "Obj_" + f.oS;
+        const base = f.oS + "/" + f.l0 + "/" + f.l1 + "/" + f.l2;
+        const animFrames = objFramesFor(kind, base);
+        let rec, im;
+        if (animFrames) {
+          rec = animFrames[animFrameIndex(animFrames.map(r => r.delay || ANIM_DEFAULT_MS))];
+          im = IMG[kind + "/" + rec.png.replace(".png", "")];
+        } else {
+          rec = spriteFor(kind, base);
+          if (rec) im = IMG[kind + "/" + rec.png.replace(".png", "")];
+        }
+        if (drawable(im)) items.push({ li, z: +f.z || 0, seq: idx++, kind: "obj", lay, list: lay.obj.children, e, f, rec, im, scf: scVal(e) / 100 });
+      }
+    }
+  }
+  items.sort((a, b) => a.li - b.li || a.z - b.z || a.seq - b.seq);
+  for (const d of items) {
+    const { lay, list, e, f, rec, im, scf } = d;
+    const ox = (rec.origin ? rec.origin[0] : 0) * scf, oy = (rec.origin ? rec.origin[1] : 0) * scf;
+    const w = im.naturalWidth * scf, h = im.naturalHeight * scf;
+    const [sx, sy] = W2SC(f.x - ox, f.y - oy);
+    if (d.kind === "obj" && f.f) {
+      ctx.save(); ctx.translate(sx + w * RCAM.z, sy); ctx.scale(-RCAM.z, RCAM.z);
+      ctx.drawImage(im, 0, 0, w, h); ctx.restore();
+    } else ctx.drawImage(im, sx, sy, w * RCAM.z, h * RCAM.z);
+    if (RCAM.rec) DRAWS[d.kind].push({ entry: e, list, layer: lay, x: f.x - ox, y: f.y - oy, w, h });
   }
 }
 
@@ -795,14 +933,24 @@ function drawLife() {
     const m = SPRITES[kind];
     let rec = null, im = null;
     if (m) {
-      const frames = [];
-      let i = 0;
-      while (true) {
-        const k = f.id + "/stand/" + i;
-        if (m[k]) { frames.push(m[k]); i++; } else break;
+      // stand 优先; 无 stand (飞行怪等) 时取首个有帧的动作, 避免只在地图上留占位圆点
+      const byAnim = {};
+      for (const k of Object.keys(m)) {
+        if (!k.startsWith(f.id + "/")) continue;
+        const seg = k.slice(f.id.length + 1).split("/");
+        if (seg.length < 2) continue;
+        (byAnim[seg[0]] = byAnim[seg[0]] || []).push([+seg[1] || 0, m[k]]);
       }
-      if (!frames.length && m[f.id + "/stand"]) frames.push(m[f.id + "/stand"]);
-      if (frames.length) {
+      let frames = null;
+      for (const a of ["stand", "move", "fly", "jump"]) {
+        if (byAnim[a]) { frames = byAnim[a]; break; }
+      }
+      if (!frames) {
+        const firstAnim = Object.keys(byAnim).sort()[0];
+        if (firstAnim) frames = byAnim[firstAnim];
+      }
+      if (frames) {
+        frames = frames.sort((a, b) => a[0] - b[0]).map(x => x[1]);
         rec = frames[animFrameIndex(frames.map(r => r.delay || ANIM_DEFAULT_MS))];
         im = IMG[kind + "/" + rec.png.replace(".png", "")];
       }
@@ -881,8 +1029,8 @@ function backRectOf(f) {
   const im = IMG["Back_" + set + "/" + rec.png.replace(".png", "")];
   if (!drawable(im)) return null;
   const halfW = previewRes.w / 2, halfH = previewRes.h / 2;
-  const wx0 = (+f.rx || 0) * (0 - MAP_CENTER.x + halfW) / 100 + (+f.x || 0) - (rec.origin ? rec.origin[0] : 0) + halfW;
-  const wy0 = (+f.ry || 0) * (0 - MAP_CENTER.y + halfH) / 100 + (+f.y || 0) - (rec.origin ? rec.origin[1] : 0) + halfH;
+  const wx0 = ANCHOR_CAM.x + (+f.rx || 0) * (ANCHOR_CAM.x - MAP_CENTER.x + halfW) / 100 + (+f.x || 0) - (rec.origin ? rec.origin[0] : 0) + halfW;
+  const wy0 = ANCHOR_CAM.y + (+f.ry || 0) * (ANCHOR_CAM.y - MAP_CENTER.y + halfH) / 100 + (+f.y || 0) - (rec.origin ? rec.origin[1] : 0) + halfH;
   const [sx, sy] = W2S(wx0, wy0);
   return { sx, sy, w: im.naturalWidth * view.z, h: im.naturalHeight * view.z };
 }
@@ -1575,8 +1723,8 @@ function worldBox(type, entry, f, layer) {
     const im = IMG["Back_" + set + "/" + rec.png.replace(".png", "")];
     if (!drawable(im)) return bad();
     const halfW = previewRes.w / 2, halfH = previewRes.h / 2;
-    const wx0 = (+f.rx || 0) * (0 - MAP_CENTER.x + halfW) / 100 + (+f.x || 0) - (rec.origin ? rec.origin[0] : 0) + halfW;
-    const wy0 = (+f.ry || 0) * (0 - MAP_CENTER.y + halfH) / 100 + (+f.y || 0) - (rec.origin ? rec.origin[1] : 0) + halfH;
+    const wx0 = ANCHOR_CAM.x + (+f.rx || 0) * (ANCHOR_CAM.x - MAP_CENTER.x + halfW) / 100 + (+f.x || 0) - (rec.origin ? rec.origin[0] : 0) + halfW;
+    const wy0 = ANCHOR_CAM.y + (+f.ry || 0) * (ANCHOR_CAM.y - MAP_CENTER.y + halfH) / 100 + (+f.y || 0) - (rec.origin ? rec.origin[1] : 0) + halfH;
     return { x: wx0, y: wy0, w: im.naturalWidth, h: im.naturalHeight };
   }
   return bad();
@@ -2457,27 +2605,35 @@ function initSections() {
     const key = sec.dataset.sect || "sect";
     const h = sec.querySelector("h3");
     if (!h) return;
-    const body = document.createElement("div");
-    body.className = "sect-b";
-    while (h.nextSibling) body.appendChild(h.nextSibling);
-    sec.appendChild(body);
-    const head = document.createElement("div");
-    head.className = "sect-h";
-    const ar = document.createElement("span");
-    ar.className = "ar";
-    const info = document.createElement("span");
-    info.className = "sect-info";
-    info.id = "sectInfo_" + key;
-    head.append(ar, h, info);
-    sec.insertBefore(head, body);
+    // 已自带 .sect-h 的面板 (中心锚点 / 背景层): 只接管折叠状态, 避免把 h3 二次搬运导致标题行只剩空箭头
+    let head = sec.querySelector(":scope > .sect-h");
+    let ar, info;
+    if (head) {
+      ar = head.querySelector(".ar");
+      info = head.querySelector(".sect-info");
+    } else {
+      const body = document.createElement("div");
+      body.className = "sect-b";
+      while (h.nextSibling) body.appendChild(h.nextSibling);
+      sec.appendChild(body);
+      head = document.createElement("div");
+      head.className = "sect-h";
+      ar = document.createElement("span");
+      ar.className = "ar";
+      info = document.createElement("span");
+      info.className = "sect-info";
+      info.id = "sectInfo_" + key;
+      head.append(ar, h, info);
+      sec.insertBefore(head, body);
+    }
     sec.dataset.wrapped = "1";
     const stored = localStorage.getItem("bd_sect_" + key);
     const collapsed = stored === null ? key === "bgm" : stored === "1";
     sec.classList.toggle("collapsed", collapsed);
-    ar.textContent = collapsed ? "▸" : "▾";
+    if (ar) ar.textContent = collapsed ? "▸" : "▾";
     head.onclick = () => {
       const now = sec.classList.toggle("collapsed");
-      ar.textContent = now ? "▸" : "▾";
+      if (ar) ar.textContent = now ? "▸" : "▾";
       localStorage.setItem("bd_sect_" + key, now ? "1" : "0");
     };
   });
@@ -2579,9 +2735,129 @@ async function delDraft(file) {
     toast("草稿已删除");
   } catch (e) { toast("删除失败: " + (e.message || e)); }
 }
+// ---------- 小地图自动生成: 整图场景渲染 → 1/2^mag 缩略 → 叠加立足点/绳梯/传送门 → 写入游戏 ----------
+// 一键完成, 进游戏即可看到 (无需二次绘制)。绿点位置取决于 miniMap 的 width/height/centerX/centerY/mag,
+// 这里按当前地图实际范围重算, 所以玩家位置始终正确。
+function mmSpriteKeys() {
+  const keys = new Set();
+  const addSet = kind => {
+    const m = SPRITES[kind]; if (!m) return;
+    for (const [, rec] of Object.entries(m)) keys.add(kind + "/" + rec.png.replace(".png", ""));
+  };
+  for (const lay of MAP.layers) {
+    const ts = lay.info && lay.info.children ? (lay.info.children.find(c => c.name === "tS") || {}).value : null;
+    if (ts) addSet("Tile_" + ts);
+    for (const e of (lay.obj ? lay.obj.children : [])) { const f = fields(e); if (f.oS) addSet("Obj_" + f.oS); }
+  }
+  const back = MAP.sections && MAP.sections.back;
+  if (back) for (const e of back.children) { const f = fields(e); if (f.bS) addSet("Back_" + f.bS); }
+  return [...keys];
+}
+async function waitImages(keys, timeoutMs) {
+  const t0 = Date.now();
+  while (Date.now() - t0 < timeoutMs) {
+    if (!keys.some(k => !drawable(IMG[k]))) return true;
+    await new Promise(r => setTimeout(r, 120));
+  }
+  return false;
+}
+async function regenMinimap() {
+  if (!MAP) { toast("请先载入地图"); return; }
+  // 0. 画布目标宽度 (可选): mag 是 2 的整数次幂, 只能逼近目标
+  let target = +$s("mmSize").value;
+  if (!target) target = Math.max(16, Math.min(2000, +$s("mmSizeCustom").value || 300));
+  // 1. 世界范围: 用客户端相机取景范围 (info VR, 缺失时已退回立足点包围盒)
+  const VR = MAP_VR;
+  const W = Math.max(1, Math.round(VR.right - VR.left)), H = Math.max(1, Math.round(VR.bottom - VR.top));
+  const mag = Math.max(0, Math.min(7, Math.round(Math.log2(W / target) || 0)));
+  const s = 1 / (1 << mag);
+  const cw = Math.max(1, Math.ceil(W * s)), ch = Math.max(1, Math.ceil(H * s));
+  // 中心点 = 世界矩形中心 (与官方数据一致: 100010000→2738/357, 100020130→1000/357 均为 VR.left+W/2)
+  // 客户端绿点公式 mx = (wx-centerX)*s + cw/2, 画布覆盖 [centerX-cw*2^mag/2, centerX+cw*2^mag/2]
+  const centerX = Math.round(VR.left + W / 2), centerY = Math.round(VR.top + H / 2);
+  // 2. 预载全部需要的精灵集
+  setStatus("生成小地图: 准备素材...");
+  const keys = [...new Set(mmSpriteKeys())];
+  for (const k of keys) ensureSpriteSetLoaded(k.split("/")[0]);
+  const ready = await waitImages(keys, 6000);
+  // 3. 离屏整图渲染 (背景走游戏视野通道: 虚拟视口=整张地图; 面积上限 3000 万像素防超大图爆内存)
+  setStatus("生成小地图: 渲染整图场景...");
+  const rz = Math.min(1, Math.sqrt(30e6 / (W * H)));
+  const scene = document.createElement("canvas");
+  scene.width = Math.max(1, Math.round(W * rz)); scene.height = Math.max(1, Math.round(H * rz));
+  const g = scene.getContext("2d");
+  const gr = g.createLinearGradient(0, 0, 0, scene.height);
+  gr.addColorStop(0, "#7cc0f0"); gr.addColorStop(1, "#bfe3ff");
+  g.fillStyle = gr; g.fillRect(0, 0, scene.width, scene.height);
+  const saved = { ctx, cv, RCAM, PV, DRAWS };
+  try {
+    ctx = g; cv = scene;
+    PV = { w: W, h: H, scale: 1 };
+    RCAM = { x: VR.left, y: VR.top, z: 1, rec: false };
+    g.save(); g.scale(rz, rz);
+    drawBacks(0); drawMapObjects(false); drawBacks(1);
+    g.restore();
+  } finally {
+    ctx = saved.ctx; cv = saved.cv; RCAM = saved.RCAM; PV = saved.PV; DRAWS = saved.DRAWS;
+    draw();
+  }
+  // 4. 缩略到 1/2^mag + 叠加立足点(黄)/绳梯(紫)/传送门(红) — 配色与客户端小地图一致
+  const mini = document.createElement("canvas");
+  mini.width = cw; mini.height = ch;
+  const mg = mini.getContext("2d");
+  mg.imageSmoothingEnabled = true; mg.imageSmoothingQuality = "high";
+  mg.drawImage(scene, 0, 0, cw, ch);
+  const w2m = (x, y) => [(x - centerX) * s + cw / 2, (y - centerY) * s + ch / 2];
+  mg.lineWidth = 1; mg.lineCap = "round";
+  mg.strokeStyle = "#ffff99";
+  walkFhNodes((node, list, f) => {
+    if (f.x1 === undefined) return;
+    const [ax, ay] = w2m(f.x1, f.y1), [bx, by] = w2m(f.x2, f.y2);
+    mg.beginPath(); mg.moveTo(ax + .5, ay + .5); mg.lineTo(bx + .5, by + .5); mg.stroke();
+  });
+  const lr = MAP.sections && MAP.sections.ladderRope;
+  if (lr) {
+    mg.strokeStyle = "#bb77dd";
+    for (const n of lr.children || []) {
+      const f = fields(n);
+      if (f.x === undefined || f.y1 === undefined) continue;
+      const [x, y1] = w2m(+f.x, +f.y1), [, y2] = w2m(+f.x, +f.y2);
+      mg.beginPath(); mg.moveTo(x + .5, y1 + .5); mg.lineTo(x + .5, y2 + .5); mg.stroke();
+    }
+  }
+  const ps = MAP.sections && MAP.sections.portal;
+  if (ps) for (const n of ps.children || []) {
+    const f = fields(n);
+    if (f.x === undefined || f.y === undefined) continue;
+    const [x, y] = w2m(+f.x, +f.y);
+    mg.fillStyle = String(f.pt) === "0" ? "#ff4444" : "#ff9955";
+    mg.beginPath(); mg.arc(x + .5, y + .5, String(f.pt) === "0" ? 1.8 : 1.2, 0, Math.PI * 2); mg.fill();
+  }
+  // 5. 写入游戏 (后端: wzimg 更新 miniMap 整数 → wzcli addcanvas 替换画布 → 同步服务端 XML)
+  setStatus("生成小地图: 写入游戏文件...");
+  const r = await fetch("/api/minimap/regen", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ map: currentMap, png: mini.toDataURL("image/png").split(",")[1],
+                           width: W, height: H, centerX, centerY, mag })
+  });
+  const j = await r.json().catch(() => ({}));
+  if (r.ok && j.ok) {
+    toast(`小地图已写入游戏: 画布 ${cw}×${ch} · mag=${mag} → 1/${1 << mag}` +
+          (cw <= 300 ? " · ≤300px 游戏内整图常显不滚动" : " · 宽度>300, 游戏内窗口可能裁剪滚动") +
+          (ready ? "" : " (部分素材未就绪, 画面可能不全)") + " · 重新进图即可看到");
+    setStatus("小地图已生成: 画布 " + cw + "×" + ch + " · mag=" + mag +
+              " · 世界 " + W + "×" + H + " · center=(" + centerX + "," + centerY + ")");
+  } else {
+    toast("生成失败: " + (j.error || ("HTTP " + r.status)));
+    setStatus("");
+  }
+}
 $s("btnDraftSave").onclick = saveDraft;
 $s("btnApply").onclick = applyDouble;
 $s("btnReload").onclick = () => location.reload();
+$s("btnRegenMini").onclick = () => regenMinimap().catch(e => { toast("生成失败: " + (e.message || e)); setStatus(""); });
+$s("mmSize").onchange = e => { $s("mmSizeCustom").style.display = +e.target.value ? "none" : "inline-block"; };
+$s("btnPreview").className = previewOn ? "green on" : "gray";
 $s("btnPreview").onclick = () => {
   previewOn = !previewOn;
   $s("btnPreview").className = previewOn ? "green on" : "gray";
@@ -2594,6 +2870,7 @@ $s("pvRes").onchange = e => {
   const old = previewLayout();
   const cx0 = old.fx + old.fw / 2, cy0 = old.fy + old.fh / 2;
   previewRes = { w, h };
+  computeMapCenter();   // 主视图背景锚定相机随分辨率更新
   if (previewOn) {
     const lay = previewLayout();
     previewPos = {
@@ -2603,7 +2880,48 @@ $s("pvRes").onchange = e => {
   }
   draw();
 };
+// 中心锚点: 手动锚定 / 画布点选 / 恢复自动 / 显示开关
+$s("btnCenterApply").onclick = () => {
+  const x = +$s("centerX").value, y = +$s("centerY").value;
+  if (!Number.isFinite(x) || !Number.isFinite(y)) { toast("请输入有效的中心坐标"); return; }
+  centerPickMode = false;
+  setCenterOverride(Math.round(x), Math.round(y));
+  toast("中心锚点已设为 (" + Math.round(x) + ", " + Math.round(y) + ")");
+};
+$s("btnCenterPick").onclick = () => {
+  centerPickMode = !centerPickMode;
+  setBanner(centerPickMode ? "🎯 中心锚点: 点击画布任意位置设为新中心 (ESC=取消)" : null);
+  refreshCenterUI();
+};
+$s("btnCenterAuto").onclick = () => {
+  centerPickMode = false;
+  setBanner(null);
+  setCenterOverride(null, null);
+  toast("中心锚点已恢复自动 (" + MAP_CENTER.x + ", " + MAP_CENTER.y + ")");
+};
+$s("btnCenterGo").onclick = () => {
+  view.x = MAP_CENTER.x - cv.width / view.z / 2;
+  view.y = MAP_CENTER.y - cv.height / view.z / 2;
+  draw();
+};
+$s("btnCenterToggle").onclick = () => {
+  showCenterAnchor = !showCenterAnchor;
+  localStorage.setItem("bd_show_center", showCenterAnchor ? "1" : "0");
+  refreshCenterUI(); draw();
+};
+// 背景层逐层显隐: 仅主视图; 游戏视野预览按客户端渲染全部层
+$s("btnBackAll").onclick = () => {
+  hiddenBack.clear(); saveHiddenBack(); renderBackLayerPanel(); draw();
+  toast("背景层已全部显示");
+};
+$s("btnBackGame").onclick = () => {
+  previewOn = true;
+  $s("btnPreview").className = "green on";
+  setStatus("游戏视野预览: 开 (框内=游戏实际画面, 全部背景层)");
+  draw();
+};
 $s("btnDel").onclick = delSel;
+$s("btnMapCanvases").onclick = () => window.open("/maps.html?map=" + encodeURIComponent(currentMap), "_blank");
 $s("speedRange").oninput = e => { animSpeed = +e.target.value; $s("speedVal").textContent = animSpeed.toFixed(1) + "x"; };
 
 // ---------- 地图选择器 ----------
@@ -2836,6 +3154,13 @@ cv.addEventListener("mousedown", e => {
     wy = cam.camY + (py - lay.fy) / lay.scale;
   } else {
     [wx, wy] = S2W(px, py);
+  }
+  if (centerPickMode) {
+    centerPickMode = false;
+    setBanner(null);
+    setCenterOverride(Math.round(wx), Math.round(wy));
+    toast("中心锚点已设为 (" + Math.round(wx) + ", " + Math.round(wy) + ")");
+    return;
   }
   if (placeMode && placeMode.type === "tile" && tileBoxOn && activeLayer === "tile") {
     // 框选铺地板: 拖框, 松开时按框选矩形生成整片地板 (风格沿用当前选中的地板块)
@@ -3143,7 +3468,8 @@ addEventListener("keydown", e => {
   if (e.key === "Delete" && (sel || selBatch.length)) delSel();
   if (e.key === "Escape") {
     hideCtxMenu();
-    if (placeMode || fhDraft || ropeDraft) { cancelPlace(); setStatus("已取消放置/绘制"); }
+    if (centerPickMode) { centerPickMode = false; setBanner(null); refreshCenterUI(); setStatus("已取消锚定"); }
+    else if (placeMode || fhDraft || ropeDraft) { cancelPlace(); setStatus("已取消放置/绘制"); }
     else { selBatch = []; sel = null; dragRect = null; $s("btnDel").disabled = true; $s("selPrev").style.display = "none"; $s("props").innerHTML = '<div class="hint">点击画布中的元素 / 拖空白框选</div>'; }
     draw();
   }

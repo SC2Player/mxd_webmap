@@ -18,7 +18,9 @@
   .row label { width:58px; color:#9aa3b2; flex-shrink:0; }
   .row input[type=text], .row input:not([type]) { flex:1; background:#1a1d24; color:#e6e9ef; border:1px solid #3a4152; border-radius:3px; padding:2px 4px; min-width:0; }
   select { background:#1a1d24; color:#e6e9ef; border:1px solid #3a4152; border-radius:3px; padding:2px 4px; }
-  button { background:#3d6fb4; color:#fff; border:0; border-radius:4px; padding:4px 10px; cursor:pointer; }
+  button { background:#3d6fb4; color:#fff; border:0; border-radius:4px; padding:4px 10px; cursor:pointer;
+           white-space:nowrap; flex-shrink:0; }
+  button.green { font-weight:600; }
   button.red { background:#b43d3d; } button.gray { background:#4a5262; } button.green { background:#2c6e49; }
   button.on { background:#2c6e49; } button.off { background:#4a5262; }
   .sect { border-top:1px solid #3a4152; margin-top:10px; padding-top:4px; }
@@ -118,11 +120,32 @@
     <datalist id="mapList"></datalist>
     <button id="btnLoadMap" class="gray">载入</button>
   </div>
+  <div class="row" style="margin:6px 0 4px">
+    <button id="btnApply" class="green" style="flex:1;min-width:0;padding:5px 10px">🚀 导入双端</button>
+    <button id="btnReload" class="gray" title="重新载入当前地图">↺ 重载</button>
+    <button id="btnRegenMini" class="gray" title="按当前绘制的地图自动生成游戏内小地图 (立足点/绳梯/传送门+场景缩略图), 并更新玩家绿点定位">🧭 生成小地图</button>
+  </div>
+  <div class="row" style="margin:0 0 4px">
+    <span class="hint" style="flex-shrink:0">小地图宽</span>
+    <select id="mmSize" title="生成的 miniMap/canvas 目标宽度 (像素)。≤300 可保证游戏内整图常显不滚动" style="flex:1;min-width:0">
+      <option value="96">96 (极小)</option>
+      <option value="128">128</option>
+      <option value="160">160</option>
+      <option value="192">192</option>
+      <option value="256" selected>256 (推荐)</option>
+      <option value="320">320</option>
+      <option value="400">400 (可能滚动)</option>
+      <option value="512">512 (会滚动)</option>
+      <option value="0">自定义...</option>
+    </select>
+    <input id="mmSizeCustom" type="number" min="16" max="2000" value="300" style="display:none;width:64px;background:#1a1d24;color:#e6e9ef;border:1px solid #3a4152;border-radius:3px;padding:2px 4px">
+  </div>
+  <div class="row" style="margin:0 0 4px">
+    <button id="btnPreview" class="gray" style="flex:1;min-width:0" title="按所选分辨率预览游戏视野">🎮 游戏视野</button>
+    <button id="btnMapCanvases" class="gray" style="flex:1;min-width:0" title="打开小地图 / 大地图画布">🗺 地图画布</button>
+  </div>
   <div class="row">
-    <button id="btnApply" class="green">🚀 导入双端</button>
-    <button id="btnReload" class="gray">↺ 重载</button>
-    <button id="btnPreview" class="gray" style="flex-shrink:0">🎮 游戏视野</button>
-    <select id="pvRes" title="预览分辨率">
+    <select id="pvRes" title="预览分辨率" style="flex:1;min-width:0">
       <option value="800x600">800×600</option>
       <option value="1024x768">1024×768</option>
       <option value="1280x720" selected>1280×720</option>
@@ -131,6 +154,36 @@
       <option value="1920x1080">1920×1080</option>
     </select>
     <span class="hint" style="margin-left:4px">动画<input type="range" id="speedRange" min="0" max="4" step="0.1" value="1" style="width:52px;vertical-align:middle"><span id="speedVal">1.0x</span></span>
+  </div>
+
+  <div class="sect" data-sect="center">
+    <div class="sect-h"><span class="ar">▼</span><h3>中心锚点 <span class="hint">(背景视差 / 定位基准)</span></h3><span class="sect-info" id="centerInfo"></span></div>
+    <div class="sect-b">
+      <div class="row">
+        <label>中心 X</label><input id="centerX" type="number" style="flex:1;min-width:0">
+        <label style="width:36px">Y</label><input id="centerY" type="number" style="flex:1;min-width:0">
+        <button id="btnCenterApply" class="green">锚定</button>
+      </div>
+      <div class="row">
+        <button id="btnCenterPick" class="gray" style="flex:1" title="点击画布任意位置设为视差中心锚点">🎯 画布点选</button>
+        <button id="btnCenterGo" class="gray" title="把视图移动到当前锚点">定位</button>
+        <button id="btnCenterAuto" class="gray" style="flex:1" title="恢复客户端默认视差中心">恢复自动</button>
+        <button id="btnCenterToggle" class="on">显示锚点 ✓</button>
+      </div>
+      <div class="hint" id="centerHint"></div>
+    </div>
+  </div>
+
+  <div class="sect" data-sect="backlayers">
+    <div class="sect-h"><span class="ar">▼</span><h3>背景层 <span class="hint">(逐层核对 / 主视图显隐)</span></h3><span class="sect-info" id="backLayerInfo"></span></div>
+    <div class="sect-b">
+      <div class="row">
+        <button id="btnBackAll" class="gray" style="flex:1" title="恢复显示全部背景层">全部显示</button>
+        <button id="btnBackGame" class="gray" style="flex:1" title="切换到游戏视野预览（按客户端渲染全部背景层）">对照游戏视野</button>
+      </div>
+      <div class="hint">仅影响主视图背景显示，不修改 WZ；「游戏视野」始终按客户端渲染全部层。多层松树叠加属原图设计，可逐层关闭核对。</div>
+      <div id="backLayerList" style="max-height:220px;overflow:auto;background:#1a1d24;border-radius:4px;padding:3px;margin-top:4px"></div>
+    </div>
   </div>
 
   <div class="sect" data-sect="bgm">
@@ -214,6 +267,6 @@
 <button id="panelToggle" title="收起侧边栏">»</button>
 <div id="ctxMenu"></div>
 <div id="toast"></div>
-<script src="webmap.js?v=70"></script>
+<script src="webmap.js?v=78"></script>
 </body>
 </html>

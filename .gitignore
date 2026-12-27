@@ -11,6 +11,7 @@ __pycache__/
 # 运行时缓存/草稿（可由工具重新生成，不入库）
 sprites/
 drafts/
+mapcanvases/
 
 # 本地工作记录（含本机路径，不入库）
 .workbuddy/

@@ -47,19 +47,22 @@ def map_srv_xml_zh(mid):
 
 def load_editable_maps():
     """可编辑白名单 (每行一个编号, # 注释, 与 check_map_ready 同一解析规则)。
-    本机存在 ../scripts/custom_maps.txt 时优先用它 (与 check_map_ready.py 同源),
-    否则退回仓库内置 scripts/custom_maps.txt, 保证 clone 后可用。
-    每次调用重读, 改清单无需重启; 清单缺失/为空时保底 EDITABLE_MAP。"""
-    src = CUSTOM_MAPS_FILE_EXT if os.path.isfile(CUSTOM_MAPS_FILE_EXT) else CUSTOM_MAPS_FILE
+    合并仓库内置 scripts/custom_maps.txt 与本机 ../scripts/custom_maps.txt (去重),
+    改任意一份都即时生效; 两份都缺失/为空时保底 EDITABLE_MAP。"""
     ids = []
-    try:
-        with open(src, encoding="utf-8-sig") as f:
-            for line in f:
-                line = line.strip()
-                if line and not line.startswith("#") and line.isdigit():
-                    ids.append(line.zfill(9))
-    except OSError:
-        pass
+    for src in (CUSTOM_MAPS_FILE, CUSTOM_MAPS_FILE_EXT):
+        if not os.path.isfile(src):
+            continue
+        try:
+            with open(src, encoding="utf-8-sig") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#") and line.isdigit():
+                        mid = line.zfill(9)
+                        if mid not in ids:
+                            ids.append(mid)
+        except OSError:
+            pass
     if EDITABLE_MAP not in ids:
         ids.append(EDITABLE_MAP)
     return ids
@@ -70,6 +73,7 @@ def is_editable(mid):
 
 
 SPRITES = os.path.join(HERE, "sprites")
+MAPCANVAS = os.path.join(HERE, "mapcanvases")  # 小地图/大地图 canvas PNG 缓存 (运行时生成)
 ACC1_IMG = GMS + r"\client\BeiDou-Client\Data\Map\Obj\acc1.img"
 ACC1_SPRITES = os.path.join(SPRITES, "Obj_acc1")
 SCALE_CACHE = os.path.join(HERE, "baked_scales.json")
@@ -518,11 +522,393 @@ def export_img_sprites(rel):
     return os.path.basename(out_dir), m
 
 
+# ---------------------------------------------------------------- 地图引用精灵集自动导出 (治根)
+
+def _ensure_life_sprites(kind, img_id):
+    """导出 Mob/Npc 精灵集; 处理 link 转发图 (本体 img 无画面, info.link 指向另一 id):
+    导出被 link 的 img, 键名/PNG 前缀改写为原 id 后别名保存, 前端 SPRITES[kind_img_id] 可直接查到。"""
+    name = kind + "_" + img_id
+    out_dir = os.path.join(SPRITES, name)
+    mf = os.path.join(out_dir, "manifest.json")
+    if os.path.isfile(mf):
+        try:
+            return name, json.loads(open(mf, encoding="utf-8-sig").read())
+        except Exception:
+            pass
+    dn, m = export_img_sprites(kind + "/" + img_id + ".img")
+    if any(k.startswith(img_id + "/") for k in m):
+        return name, m
+    # 本体无画面 → 查 link
+    link_id = None
+    try:
+        r = ET.parse(os.path.join(WZ_XML, kind + ".wz", img_id + ".img.xml")).getroot()
+        info = next((c for c in r if c.get("name") == "info"), None)
+        if info is not None:
+            lk = next((c for c in info if c.get("name") == "link"), None)
+            link_id = lk.get("value") if lk is not None else None
+    except Exception:
+        pass
+    if not (link_id and regex_mod.match(r"^\d+$", link_id)):
+        return name, m
+    ldn, lm = export_img_sprites(kind + "/" + link_id + ".img")
+    os.makedirs(out_dir, exist_ok=True)
+    for fn in os.listdir(os.path.join(SPRITES, ldn)):
+        if fn.endswith(".png"):
+            shutil.copyfile(os.path.join(SPRITES, ldn, fn), os.path.join(out_dir, fn))
+    am = {}
+    for k, rec in lm.items():
+        nk = img_id + k[len(link_id):] if k.startswith(link_id + "/") else k
+        nr = dict(rec)
+        if nr.get("png", "").startswith(link_id + "_"):
+            nr["png"] = img_id + nr["png"][len(link_id):]
+        am[nk] = nr
+    with open(mf, "w", encoding="utf-8") as f:
+        json.dump(am, f, ensure_ascii=False)
+    return name, am
+
+
+def ensure_map_sprites(root):
+    """根修: 按地图实际引用自动导出全部所需精灵集 (Tile/Back/Mob/Npc)。
+    之前 sprites/ 只有一份手工挑选的子集, 未导出的地图 (如 670000200 woodMarble / Amoria 怪)
+    在编辑器里 tile 不显示、life 只有占位圆点; 此处缺什么导什么, 任何地图开箱即渲染。
+    返回 {精灵集名: manifest} 随 /api/map 下发, 前端首次加载即可合并, 无需二次刷新。"""
+    out = {}
+
+    def ensure_set(kind, img_name):
+        name = kind + "_" + img_name
+        if name in out:
+            return
+        try:
+            dn, m = export_img_sprites(kind + "/" + img_name + ".img")
+            out[name] = m
+        except Exception:
+            pass  # 数据缺失: 前端按占位/不显示处理
+
+    for li in range(8):
+        lay = root.get(str(li))
+        if lay is None:
+            continue
+        info = lay.get("info")
+        ts = info.get("tS") if info is not None else None
+        if ts is not None and ts.value:
+            ensure_set("Tile", ts.value)
+    sec = root.get("back")
+    if sec is not None:
+        for e in sec.children:
+            b = e.get("bS")
+            if b is not None and b.value:
+                ensure_set("Back", b.value)
+    sec = root.get("life")
+    if sec is not None:
+        for e in sec.children:
+            t = e.get("type")
+            mid_ = e.get("id")
+            if t is None or mid_ is None or not str(mid_.value or "").isdigit():
+                continue
+            kind = "Npc" if t.value == "n" else "Mob"
+            try:
+                name, m = _ensure_life_sprites(kind, mid_.value)
+                out[name] = m
+            except Exception:
+                pass
+    return out
+
+
+# ---------------------------------------------------------------- 小地图 / 大地图 canvas
+
+def export_img_canvas_cache(rel, sub):
+    """用 wzcli exportpng 把指定 img 的全部 canvas 导出到 mapcanvases/<sub>/ 缓存。
+    按源 img 的 mtime_ns/size 作签名, 未变动直接复用; 返回 manifest {路径: {png, origin, z}}。"""
+    src = img_abs_path(rel)
+    if src is None:
+        raise FileNotFoundError(rel)
+    st = os.stat(src)
+    sig = "%d|%d" % (st.st_mtime_ns, st.st_size)
+    out = os.path.join(MAPCANVAS, *sub.split("/"))
+    mf = os.path.join(out, "manifest.json")
+    sigp = os.path.join(out, ".sig")
+    if os.path.isfile(mf) and os.path.isfile(sigp):
+        try:
+            if open(sigp, encoding="utf-8").read() == sig:
+                return json.loads(open(mf, encoding="utf-8-sig").read())
+        except Exception:
+            pass
+    os.makedirs(out, exist_ok=True)
+    r = subprocess.run([os.path.join(WZCLI_DIR, "wzcli.exe"), "exportpng", src, out],
+                       capture_output=True, text=True, cwd=WZCLI_DIR)
+    if not os.path.isfile(mf):
+        raise RuntimeError("exportpng failed: " + (r.stdout or "") + (r.stderr or "")[-300:])
+    with open(sigp, "w", encoding="utf-8") as f:
+        f.write(sig)
+    return json.loads(open(mf, encoding="utf-8-sig").read())
+
+
+def _canvas_rec(manifest, key, url_prefix):
+    """manifest 条目 → 带绝对 URL 与像素尺寸的画布描述"""
+    rec = manifest.get(key)
+    if not rec:
+        return None
+    from PIL import Image
+    fn = rec["png"]
+    fp = os.path.join(MAPCANVAS, url_prefix[len("/mapcanvases/"):].replace("/", os.sep), fn)
+    w = h = 0
+    if os.path.isfile(fp):
+        with Image.open(fp) as im:
+            w, h = im.size
+    return {"url": url_prefix + "/" + fn, "w": w, "h": h,
+            "origin": rec.get("origin"), "z": rec.get("z", 0)}
+
+
+def _helper_markers():
+    """MapHelper.img 的 mapMark / minimap 角色点 / worldMap 当前位置点"""
+    try:
+        m = export_img_canvas_cache("MapHelper.img", "maphelper")
+    except Exception:
+        return {"mark": {}, "minimap": {}, "curPos": {}}
+    pre = "/mapcanvases/maphelper"
+    urls = {k: (r or {}).get("url") for k, r in ((k, _canvas_rec(m, k, pre)) for k in m)}
+
+    def pick(prefix):
+        return {k[len(prefix):]: u for k, u in urls.items() if k.startswith(prefix) and u}
+
+    return {
+        "mark": pick("MapHelper/mark/"),
+        "minimap": pick("MapHelper/minimap/"),
+        "curPos": pick("MapHelper/worldMap/curPos/"),
+    }
+
+
+def minimap_info(mid):
+    """读取一张地图的 miniMap 节点并导出其 canvas PNG, 供小地图画布绘制。"""
+    if not regex_mod.match(r"^\d{9}$", mid or ""):
+        raise ValueError("非法地图 id: " + str(mid))
+    root = wzimg.parse_img(open(map_img_path(mid), "rb").read(), IV)
+    mm = root.get("miniMap")
+    info = root.get("info")
+
+    def child_int(node, name, default=None):
+        c = node.get(name) if node else None
+        return int(c.value) if c is not None and c.value is not None else default
+
+    def child_str(node, name, default=""):
+        c = node.get(name) if node else None
+        return str(c.value) if c is not None and c.value is not None else default
+
+    mag = child_int(mm, "mag", 4)
+    rel = "Map/Map" + mid[0] + "/" + mid + ".img"
+    m = export_img_canvas_cache(rel, "minimap/" + mid)
+    canvas = _canvas_rec(m, mid + "/miniMap/canvas", "/mapcanvases/minimap/" + mid)
+    return {
+        "map": mid,
+        "canvas": canvas,
+        "width": child_int(mm, "width", 0),
+        "height": child_int(mm, "height", 0),
+        "centerX": child_int(mm, "centerX", 0),
+        "centerY": child_int(mm, "centerY", 0),
+        "mag": mag,
+        "scale": 1.0 / (1 << mag) if mag is not None else 1.0 / 16,
+        "mapMark": child_str(info, "mapMark"),
+        "hideMinimap": child_int(info, "hideMinimap", 0),
+        "markers": _helper_markers(),
+        "vr": {
+            "left": child_int(info, "VRLeft", 0),
+            "top": child_int(info, "VRTop", 0),
+            "right": child_int(info, "VRRight", 0),
+            "bottom": child_int(info, "VRBottom", 0),
+        },
+    }
+
+
+def _xml_child(el, name):
+    return next((c for c in el if c.get("name") == name), None)
+
+
+def _xml_int(el, name, default=0):
+    c = _xml_child(el, name)
+    return int(c.get("value", default)) if c is not None and c.get("value") not in (None, "") else default
+
+
+def _xml_str(el, name, default=""):
+    c = _xml_child(el, name)
+    return c.get("value", default) if c is not None else default
+
+
+def _xml_vec(el, name):
+    c = _xml_child(el, name)
+    return [int(c.get("x", 0)), int(c.get("y", 0))] if c is not None else [0, 0]
+
+
+def worldmap_names():
+    base = os.path.join(WZ_XML, "Map.wz", "WorldMap")
+    if not os.path.isdir(base):
+        return []
+    return sorted(f[:-8] for f in os.listdir(base) if f.endswith(".img.xml"))
+
+
+# ---------------------------------------------------------------- 自定义大地图 (编辑模式)
+
+WORLDMAPS_DIR = os.path.join(HERE, "worldmaps")          # 自定义区域: <名>.json + <名>_base.png
+WM_NAME_RE = r"^[A-Za-z][A-Za-z0-9_]{0,31}$"
+
+
+def all_worldmap_names():
+    """官方 XML 区域 + 自定义区域 (自定义排在前, 便于选择器置顶)"""
+    return sorted(set(custom_worldmap_names())) + worldmap_names()
+
+
+def custom_worldmap_names():
+    if not os.path.isdir(WORLDMAPS_DIR):
+        return []
+    out = []
+    for f in os.listdir(WORLDMAPS_DIR):
+        if f.endswith(".json") and regex_mod.match(WM_NAME_RE, f[:-5]):
+            out.append(f[:-5])
+    return sorted(set(out))
+
+
+def _wm_spot_ok(s):
+    return (isinstance(s, dict) and isinstance(s.get("spot"), list) and len(s["spot"]) == 2
+            and all(isinstance(v, (int, float)) for v in s["spot"])
+            and isinstance(s.get("maps", []), list))
+
+
+def _wm_link_ok(l):
+    return (isinstance(l, dict) and isinstance(l.get("pos"), list) and len(l["pos"]) == 2
+            and all(isinstance(v, (int, float)) for v in l["pos"])
+            and regex_mod.match(r"^WorldMap\d{0,3}$|^[A-Za-z][A-Za-z0-9_]{0,31}$", str(l.get("linkMap", ""))))
+
+
+def custom_worldmap_region(name):
+    """自定义区域 JSON → 与 worldmap_region 同构的 region; 不存在返回 None"""
+    if not regex_mod.match(WM_NAME_RE, name or ""):
+        return None
+    p = os.path.join(WORLDMAPS_DIR, name + ".json")
+    if not os.path.isfile(p):
+        return None
+    try:
+        d = json.loads(open(p, encoding="utf-8").read())
+    except Exception:
+        return None
+    base = d.get("base") if isinstance(d.get("base"), dict) else {}
+    spots = [s for s in d.get("spots", []) if _wm_spot_ok(s)]
+    links = [l for l in d.get("links", []) if _wm_link_ok(l)]
+    burl = base.get("url")
+    return {
+        "name": name,
+        "parentMap": d.get("parentMap", "WorldMap"),
+        "base": {"url": burl, "w": int(base.get("w", 0)), "h": int(base.get("h", 0)),
+                 "origin": [int(base.get("origin", [0, 0])[0]), int(base.get("origin", [0, 0])[1])]} if burl else None,
+        "spots": spots,
+        "links": links,
+        "custom": True,
+    }
+
+
+def worldmap_region(name):
+    """解析 WorldMap/WorldMapNNN.img.xml 并导出底图/路径/跳转图标, 供大地图画布绘制。
+    存在同名自定义区域 (worldmaps/<名>.json) 时优先返回自定义版。"""
+    if not regex_mod.match(r"^(WorldMap\d{0,3}|[A-Za-z][A-Za-z0-9_]{0,31})$", name or ""):
+        raise ValueError("非法大地图区域: " + str(name))
+    custom = custom_worldmap_region(name)
+    if custom is not None:
+        return custom
+    xmlp = os.path.join(WZ_XML, "Map.wz", "WorldMap", name + ".img.xml")
+    if not os.path.isfile(xmlp):
+        raise FileNotFoundError(name)
+    root = ET.parse(xmlp).getroot()
+    pre = "/mapcanvases/worldmap/" + name
+    m = export_img_canvas_cache("WorldMap/" + name + ".img", "worldmap/" + name)
+
+    def canvas_of(el, path):
+        if el is None:
+            return None
+        rec = _canvas_rec(m, name + "/" + path, pre)
+        if rec:
+            v = _xml_child(el, "origin")
+            if v is not None and rec["origin"] is None:
+                rec["origin"] = [int(v.get("x", 0)), int(v.get("y", 0))]
+        return rec
+
+    base_img = _xml_child(root, "BaseImg")
+    base = canvas_of(base_img, "BaseImg/0")
+    spots, links = [], []
+    ml = _xml_child(root, "MapList")
+    if ml is not None:
+        for c in ml:
+            if c.tag != "imgdir" or not c.get("name", "").isdigit():
+                continue
+            nos = _xml_child(c, "mapNo")
+            maps = [int(x.get("value")) for x in nos if x.tag == "int"] if nos is not None else []
+            spots.append({
+                "id": int(c.get("name")),
+                "spot": _xml_vec(c, "spot"),
+                "type": _xml_int(c, "type", 0),
+                "title": _xml_str(c, "title"),
+                "maps": maps,
+                "path": canvas_of(c, "MapList/%s/path" % c.get("name")),
+            })
+    mlinks = _xml_child(root, "MapLink")
+    if mlinks is not None:
+        for c in mlinks:
+            if c.tag != "imgdir" or not c.get("name", "").isdigit():
+                continue
+            lk = _xml_child(c, "link")
+            if lk is None:
+                continue
+            links.append({
+                "id": int(c.get("name")),
+                "linkMap": _xml_str(lk, "linkMap"),
+                "toolTip": _xml_str(c, "toolTip"),
+                "img": canvas_of(lk, "MapLink/%s/link/linkImg" % c.get("name")),
+                "spot": _xml_vec(lk, "spot"),
+            })
+    return {
+        "name": name,
+        "parentMap": _xml_str(_xml_child(root, "info"), "parentMap"),
+        "base": base,
+        "spots": spots,
+        "links": links,
+    }
+
+
+def worldmap_find_map(mid):
+    """在全部 WorldMap*.img.xml 与自定义区域中查找某个地图编号所属的区域与点位。"""
+    if not regex_mod.match(r"^\d{9}$", mid or ""):
+        raise ValueError("非法地图 id: " + str(mid))
+    for name in custom_worldmap_names():
+        reg = custom_worldmap_region(name)
+        for s in reg["spots"]:
+            if str(mid) in [str(m) for m in s.get("maps", [])]:
+                return {"region": name, "spot": int(s.get("id", 0)),
+                        "spotVec": s["spot"], "type": int(s.get("type", 0)),
+                        "title": s.get("title", "")}
+    base = os.path.join(WZ_XML, "Map.wz", "WorldMap")
+    for name in worldmap_names():
+        try:
+            root = ET.parse(os.path.join(base, name + ".img.xml")).getroot()
+        except Exception:
+            continue
+        ml = _xml_child(root, "MapList")
+        if ml is None:
+            continue
+        for c in ml:
+            nos = _xml_child(c, "mapNo")
+            if nos is None:
+                continue
+            for x in nos:
+                if x.tag == "int" and x.get("value") == str(mid):
+                    return {"region": name, "spot": int(c.get("name")),
+                            "spotVec": _xml_vec(c, "spot"),
+                            "type": _xml_int(c, "type", 0),
+                            "title": _xml_str(c, "title")}
+    return None
+
+
 def img_abs_path(rel):
     """rel → 客户端散装 img 绝对路径; 不存在返回 None。Map.wz 下的 (Obj/Back/Tile/Map)
     在 Data\\Map\\, 其余 (Mob/Npc/…) 在 Data\\ 直属。"""
-    first = rel.split("/")[0]
-    sub = "Map" if first in ("Obj", "Back", "Tile", "Map") else ""
+    first = os.path.splitext(rel.split("/")[0])[0]
+    sub = "Map" if first in ("Obj", "Back", "Tile", "Map", "WorldMap", "MapHelper", "Effect", "Physics") else ""
     p = os.path.join(GMS, "client", "BeiDou-Client", "Data", sub, rel.replace("/", os.sep))
     return p if os.path.exists(p) else None
 
@@ -574,7 +960,8 @@ def img_layers_json(mid=None):
     for sec in ("life", "portal", "foothold", "seat", "back", "ladderRope", "reactor", "miniMap", "info"):
         s = root.get(sec)
         sections[sec] = node_to_json(s) if s else None
-    return {"layers": layers, "sections": sections}
+    sprites = ensure_map_sprites(root)   # 治根: 地图引用的 Tile/Back/Mob/Npc 精灵集缺什么导什么
+    return {"layers": layers, "sections": sections, "sprites": sprites}
 
 
 def renumber_indexed(children, start=0):
@@ -921,12 +1308,61 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(200, "image/png", body, cache="3600")
                 else:
                     self._send(404, "text/plain", b"no sprite")
-            elif u in ("/webmap.js",) and ".." not in u:
+            elif u in ("/webmap.js", "/maps.js", "/maps.html") and ".." not in u:
                 fp = os.path.join(HERE, u.lstrip("/"))
+                ctype = "text/html; charset=utf-8" if u.endswith(".html") else "application/javascript; charset=utf-8"
                 if os.path.isfile(fp):
-                    self._send(200, "application/javascript", open(fp, "rb").read())
+                    self._send(200, ctype, open(fp, "rb").read())
                 else:
-                    self._send(404, "text/plain", b"no js")
+                    self._send(404, "text/plain", b"not found")
+            elif u.startswith("/mapcanvases/") and ".." not in u:
+                fp = os.path.join(MAPCANVAS, u[len("/mapcanvases/"):].replace("/", os.sep))
+                if os.path.isfile(fp):
+                    self._send(200, "image/png", open(fp, "rb").read(), cache="3600")
+                else:
+                    self._send(404, "text/plain", b"no canvas png")
+            elif u.startswith("/worldmaps/") and ".." not in u:
+                fp = os.path.join(WORLDMAPS_DIR, u[len("/worldmaps/"):].replace("/", os.sep))
+                if os.path.isfile(fp) and fp.lower().endswith((".png", ".json")):
+                    ctype = "image/png" if fp.lower().endswith(".png") else "application/json; charset=utf-8"
+                    self._send(200, ctype, open(fp, "rb").read(), cache="3600")
+                else:
+                    self._send(404, "text/plain", b"no worldmap file")
+            elif u == "/api/minimap":
+                qs = parse_qs(urlparse(self.path).query)
+                mid = qs.get("map", [EDITABLE_MAP])[0]
+                try:
+                    self._send(200, "application/json",
+                               json.dumps(minimap_info(mid), ensure_ascii=False).encode())
+                except Exception as e:
+                    self._send(500, "text/plain", ("minimap failed: " + str(e)).encode())
+            elif u == "/api/worldmap":
+                qs = parse_qs(urlparse(self.path).query)
+                region = qs.get("region", [""])[0]
+                mid = qs.get("map", [""])[0]
+                try:
+                    if mid and not region:
+                        hit = worldmap_find_map(mid)
+                        region = hit["region"] if hit else "WorldMap"
+                        data = {"regions": all_worldmap_names(), "found": hit,
+                                "region": worldmap_region(region)}
+                    elif region:
+                        data = {"regions": all_worldmap_names(), "found": None,
+                                "region": worldmap_region(region)}
+                    else:
+                        data = {"regions": all_worldmap_names(), "found": None, "region": None}
+                    self._send(200, "application/json",
+                               json.dumps(data, ensure_ascii=False).encode())
+                except Exception as e:
+                    self._send(500, "text/plain", ("worldmap failed: " + str(e)).encode())
+            elif u == "/api/worldmap/find":
+                qs = parse_qs(urlparse(self.path).query)
+                mid = qs.get("map", [""])[0]
+                try:
+                    self._send(200, "application/json",
+                               json.dumps(worldmap_find_map(mid), ensure_ascii=False).encode())
+                except Exception as e:
+                    self._send(500, "text/plain", ("worldmap find failed: " + str(e)).encode())
             elif u == "/api/preview":
                 qs = parse_qs(urlparse(self.path).query)
                 rel = qs.get("rel", [""])[0]
@@ -1206,6 +1642,75 @@ class Handler(BaseHTTPRequestHandler):
                     sync_xml_from_img(mid)
                 self._send(200, "application/json", json.dumps(
                     {"ok": True, "size": len(data)}).encode())
+            elif u == "/api/minimap/regen":
+                # 前端渲染整图场景缩略图并算好 miniMap 参数 → 这里写回 .img 双端同步
+                mid = str(body.get("map", EDITABLE_MAP))
+                if not is_editable(mid):
+                    self._send(403, "application/json", json.dumps(
+                        {"ok": False, "error": "只读地图: 仅自制图清单内的地图可生成小地图"}).encode()); return
+                import base64 as b64mod, io
+                from PIL import Image as PILImage
+                try:
+                    raw = b64mod.b64decode(body.get("png", ""), validate=True)
+                    with PILImage.open(io.BytesIO(raw)) as _im:
+                        _im.load()
+                        png_w, png_h = _im.size
+                except Exception as e:
+                    self._send(400, "application/json", json.dumps(
+                        {"ok": False, "error": "PNG 数据无效: " + str(e)}).encode()); return
+                ints = {}
+                for k in ("width", "height", "centerX", "centerY", "mag"):
+                    v = body.get(k)
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        ints[k] = int(v)
+                if not (0 <= ints.get("mag", 0) <= 7) or png_w <= 0 or png_h <= 0:
+                    self._send(400, "application/json", json.dumps(
+                        {"ok": False, "error": "miniMap 参数非法"}).encode()); return
+                ok_msg = None
+                import shutil as _shutil
+                with SAVE_LOCK:
+                    cli_img = map_img_path(mid)
+                    bak = cli_img + ".webbak"
+                    if not os.path.exists(bak):
+                        _shutil.copy2(cli_img, bak)
+                    root = wzimg.parse_img(open(cli_img, "rb").read(), IV)
+                    mm = root.get("miniMap")
+                    if mm is None or mm.kind != "sub":
+                        mm = wzimg.Node("miniMap", "sub", children=[])
+                        root.children.append(mm)
+                    # canvas 占位 (旧 canvas 保留, 稍后由 wzcli addcanvas 原子替换像素)
+                    if mm.get("canvas") is None or mm.get("canvas").kind != "canvas":
+                        mm.children.append(wzimg.Node("canvas", "canvas", png_raw=b""))
+                    for k, v in ints.items():
+                        n = mm.get(k)
+                        if n is None:
+                            mm.children.append(wzimg.Node(k, "int", v))
+                        else:
+                            n.kind = "int"; n.value = v
+                    data = wzimg.write_img(root, IV)
+                    open(cli_img, "wb").write(data)
+                    os.makedirs(MAPCANVAS, exist_ok=True)
+                    png_tmp = os.path.join(MAPCANVAS, "regen_%s.png" % mid)
+                    open(png_tmp, "wb").write(raw)
+                    r = subprocess.run(
+                        [os.path.join(WZCLI_DIR, "wzcli.exe"), "addcanvas", cli_img, "miniMap", "canvas", png_tmp],
+                        capture_output=True, text=True, cwd=WZCLI_DIR)
+                    wz_ok = r.returncode == 0 and os.path.isfile(cli_img)
+                    if wz_ok:
+                        wzimg.parse_img(open(cli_img, "rb").read(), IV)  # 自校验
+                        sync_xml_from_img(mid)
+                    else:
+                        _shutil.copy2(bak, cli_img)  # wzcli 失败回滚到写入前
+                        wzimg.parse_img(open(cli_img, "rb").read(), IV)
+                    try:
+                        os.remove(png_tmp)
+                    except OSError:
+                        pass
+                    ok_msg = {"ok": wz_ok, "canvas": [png_w, png_h],
+                              "size": os.path.getsize(cli_img),
+                              "error": None if wz_ok else ("addcanvas 失败: " + (r.stdout or "") + (r.stderr or "")[-200:])}
+                self._send(200 if ok_msg["ok"] else 500, "application/json",
+                           json.dumps(ok_msg, ensure_ascii=False).encode())
             elif u == "/api/tileset":
                 mid = str(body.get("map", EDITABLE_MAP))
                 if not is_editable(mid):
@@ -1236,6 +1741,73 @@ class Handler(BaseHTTPRequestHandler):
                     open(cli_img, "wb").write(data)
                     sync_xml_from_img(mid)
                 self._send(200, "application/json", json.dumps({"ok": True, "layers": n}).encode())
+            elif u == "/api/worldmap/save":
+                # 自定义大地图保存 (worldmaps/<名>.json)。同名官方区域会被它优先遮蔽, 前端有确认提示。
+                name = str(body.get("name", ""))
+                if not regex_mod.match(WM_NAME_RE, name):
+                    self._send(400, "application/json", json.dumps(
+                        {"ok": False, "error": "区域名非法: 字母开头, 仅字母/数字/下划线, ≤32 字符"}).encode()); return
+                reg = body.get("region")
+                if not isinstance(reg, dict):
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": "缺少 region"}).encode()); return
+                base = reg.get("base") if isinstance(reg.get("base"), dict) else {}
+                burl = str(base.get("url", ""))
+                if burl and not regex_mod.match(r"^/worldmaps/[A-Za-z0-9_]+_base\.png$", burl):
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": "底图 url 非法"}).encode()); return
+                spots = [s for s in reg.get("spots", []) if _wm_spot_ok(s)]
+                links = [l for l in reg.get("links", []) if _wm_link_ok(l)]
+                payload = {
+                    "parentMap": str(reg.get("parentMap", "WorldMap"))[:32],
+                    "base": {"url": burl,
+                             "w": int(base.get("w", 0) or 0), "h": int(base.get("h", 0) or 0),
+                             "origin": [int(base.get("origin", [0, 0])[0] or 0), int(base.get("origin", [0, 0])[1] or 0)]} if burl else None,
+                    "spots": [{"id": int(s.get("id", i)), "spot": [int(s["spot"][0]), int(s["spot"][1])],
+                               "type": int(s.get("type", 0) or 0), "title": str(s.get("title", ""))[:64],
+                               "maps": [int(m) for m in s.get("maps", [])]}
+                              for i, s in enumerate(spots)],
+                    "links": [{"id": int(l.get("id", i)), "pos": [int(l["pos"][0]), int(l["pos"][1])],
+                               "linkMap": str(l.get("linkMap", "WorldMap")), "toolTip": str(l.get("toolTip", ""))[:64]}
+                              for i, l in enumerate(links)],
+                }
+                os.makedirs(WORLDMAPS_DIR, exist_ok=True)
+                tmp = os.path.join(WORLDMAPS_DIR, "_" + name + ".tmp")
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False)
+                os.replace(tmp, os.path.join(WORLDMAPS_DIR, name + ".json"))
+                self._send(200, "application/json", json.dumps({"ok": True, "file": name + ".json"}).encode())
+            elif u == "/api/worldmap/upload":
+                # 上传自定义底图 PNG (base64), 存 worldmaps/<名>_base.png
+                import base64 as b64mod, io
+                from PIL import Image as PILImage
+                name = str(body.get("name", ""))
+                if not regex_mod.match(WM_NAME_RE, name):
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": "区域名非法"}).encode()); return
+                try:
+                    raw = b64mod.b64decode(body.get("data", ""), validate=True)
+                    with PILImage.open(io.BytesIO(raw)) as im:
+                        im.load()
+                        w, h = im.size
+                        im = im.convert("RGBA")
+                except Exception as e:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": "PNG 数据无效: " + str(e)}).encode()); return
+                if w <= 0 or h <= 0 or w > 8192 or h > 8192 or len(raw) > 16 * 1024 * 1024:
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": "底图尺寸/大小超限"}).encode()); return
+                os.makedirs(WORLDMAPS_DIR, exist_ok=True)
+                fp = os.path.join(WORLDMAPS_DIR, name + "_base.png")
+                open(fp, "wb").write(raw)
+                self._send(200, "application/json", json.dumps(
+                    {"ok": True, "url": "/worldmaps/" + name + "_base.png", "w": w, "h": h}).encode())
+            elif u == "/api/worldmap/delete":
+                name = str(body.get("name", ""))
+                if not regex_mod.match(WM_NAME_RE, name):
+                    self._send(400, "application/json", json.dumps({"ok": False, "error": "区域名非法"}).encode()); return
+                removed = []
+                for fn in (name + ".json", name + "_base.png"):
+                    fp = os.path.join(WORLDMAPS_DIR, fn)
+                    if os.path.isfile(fp):
+                        os.remove(fp)
+                        removed.append(fn)
+                self._send(200, "application/json", json.dumps({"ok": True, "removed": removed}).encode())
             else:
                 self._send(404, "text/plain", b"not found")
         except Exception as e:

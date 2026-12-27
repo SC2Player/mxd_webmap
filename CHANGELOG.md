@@ -6,6 +6,98 @@
 
 > 早期详细开发日志迁移自原 README，根因分析与字段规则等技术细节完整保留。
 
+## [2026-12-27]
+
+### 修复
+
+- **图层跨层绘制顺序错误（tile/obj 交错层叠）**（`webmap.js`，脚本 `?v=78`）：原 `draw()` / `drawGamePreview()` / 小地图渲染均为 `drawBacks(0) → drawTiles() → drawObjs() → drawBacks(1)`，即先画完全部 0~7 层的地形再画全部物件。这会让低层 tile 盖住高层 obj（例如 670000200 中 layer 5 的草地矩形压在 layer 3/4 的棕榈树干上），视觉上层叠混乱，点选命中的也是视觉上被遮住的元素。
+  - 改为统一 `drawMapObjects(respectVis)`：先按层 `0→7`，层内按 z 升序——obj 用条目 `z`（通常 7~11），tile 用 `Tile/*.img` 素材 `z`（通常 ≤0）+ 1000（使地板边缘压住装饰物底部），同 z 保持 WZ 原顺序。与客户端及 HaCreator/GM 客户端的层级规则一致；主视图仍尊重 tile/obj 显隐与 obj 层过滤，游戏视野/小地图全绘。
+  - 像素验证（670000200 游戏截图 1920×1074，1.5× 缩放、相机左上角 `(-31.75,1634.125)`）：在 tile/obj 真实重叠区（43521 px），旧顺序 MAE **44.58**，按层+z 新顺序 **30.71**（降低 31%）；树干处异常亮绿矩形消失，与游戏截图一致。全区域 MAE 27.90 → 27.01。
+  - 新增可选 URL 初始视角参数 `?vx=&vy=&vz=` 便于精确复现与定位坐标。
+
+- **折叠面板标题行错位（前端显示）**（`webmap.js`，脚本 `?v=76`）：「中心锚点」「背景层」两个面板在 HTML 中已自带 `.sect-h`（含自定义 `.sect-info` 显示坐标/层数），但 `initSections()` 仍按旧模板二次包装，把 `<h3>` 从原行搬走并另建一个位于面板底部的标题行，导致顶部只剩一个空箭头、标题跑到页面下方。改为检测 `:scope > .sect-h` 时只接管折叠状态与点击，不再搬运节点；其余面板仍走原自动包装逻辑。
+
+- **背景层逐层显隐面板**（`index.html` + `webmap.js`，脚本 `?v=75`）：右侧「背景层」列出当前地图 `back` 全部条目（序号、素材集/编号、rx/ry、type、前后景），点击圆点即可在主视图单独隐藏/显示该层以核对元素来源（按地图持久化，仅界面辅助，不修改 WZ）；「全部显示」一键复位，「对照游戏视野」切到按客户端渲染全部层的预览通道。同时更正 `drawBacks` 上方过时的 `type` 注释以与 MapleLib `BackgroundType` 对齐。
+
+### 说明
+
+- **670000200「两排树干」排查结论**：用户隐藏地形后看到的上下两排树干并非重复渲染，而是原图 `back` 中 3 层独立松树素材叠加所致——`Amoria/0`（远景深绿细松 159×179，ry=-11）、`Amoria/1`（中景青绿松 214×210，ry=-12）、`Amoria/2`（近景亮绿松 309×290，ry=-13）均为 `type=1` 水平平铺、树冠顶基本对齐，但树高不同使树干底依次错开约 90px，中间露出 `WeddingGL/8` 田野的亮绿灌木带，视觉上形成「两排树」。游戏内因石砖/草地地形遮挡了下半截树干只见一排树冠；`drawOneBack` 公式与 MapleLib `CalculateBackgroundPosX/Y` 一致，无重复绘制。
+
+### 修复
+
+- **670000200 背景视差中心彻底治根（游戏截图逐像素标定）**（`webmap.js`）：此前把 `MAP_CENTER` 回退为立足点包围盒中心 `(630,1817)` 仍不对——松林/田野/假海面带依旧悬浮。用用户提供的游戏内截图（1920×1074，按石砖精灵模板匹配标定缩放 1.5、相机中心 `(608,1994)`）复现 `drawOneBack` 并对森林带逐像素比对，确认真值：
+  - 这类老式地图 `info` 没有 `VRLeft/VRTop/VRRight/VRBottom`，v83 客户端背景视差中心默认为 **`(0,0)`**；既不是 `miniMap.centerX/Y=(438,-928)`（陈旧数据），也不是立足点包围盒中心 `(630,1817)`。
+  - 定量验证：森林带 MAE 在 `(0,0)` = 19.68；`centerY=200` 升至 40.9，`400` 升至 61.8；旧值 `1817` 使松林/海面/田野整体上移形成悬浮带与假海面横带。修正后游戏视野与游戏截图松林轮廓逐峰对齐。
+  - 规则：`info` 有合法 VR → `MAP_CENTER = VR 中心`；无 VR（老式地图）→ `(0,0)`；`MAP_VR` 仍用于相机夹紧/取景，与视差中心解耦。主视图背景改为锚定在 `ANCHOR_CAM`（取景中心对应的相机左上角），使主视图与游戏视野一致，且背景拾取/拖拽框（`backRectOf`/`worldBox`）同步更新。
+- **中心锚点（编辑器辅助定位）**（`index.html` + `webmap.js`，脚本 `?v=74`）：右侧新增「中心锚点」面板，显示当前视差中心与来源（VR 中心 / 旧图默认 / 手动锚定）；画布绘制固定十字锚点、贯穿参考虚线与坐标标签（视差中心不在视野内时于边缘显示方向箭头），游戏视野内同步投影；支持手动输入 X/Y 锚定、画布点选锚定、「定位」跳转至锚点、「恢复自动」及显示开关（仅本机界面，不修改 WZ）；支持 `?preview=1` 直达游戏视野预览。
+
+## [2026-12-26]
+
+### 新增
+
+- **大地图可编辑模式**（`maps.html` + `maps.js` + `server.py`，侧栏「大地图编辑」面板）：
+  - 自定义区域存于 `worldmaps/<名>.json` + `<名>_base.png`，不改动 WZ 数据；同名官方区域会被自定义版优先遮蔽（保存官方区域时前端有确认提示）。
+  - 服务端新增 `POST /api/worldmap/upload`（base64 底图 PNG 上传，尺寸/大小校验）、`POST /api/worldmap/save`（区域 JSON 原子写入 + 字段校验）、
+    `POST /api/worldmap/delete`、`GET /worldmaps/*` 静态服务；`/api/worldmap` 的 regions 列表并入自定义区域，
+    `worldmap_region` 优先读自定义 JSON，`worldmap_find_map` 也扫描自定义区域（自定义地图编号可定位到大地图）。
+  - 前端编辑模式：进入编辑后拖动点位/跳转调整位置；「＋点位 / ＋跳转」后在画布点击落位；表单编辑编号/坐标/类型/标题/地图号（逗号分隔）/linkMap/提示/底图锚点；
+    Delete 删除选中；「上传自定义底图」对官方区域自动提示转存为新自定义区域（复制原点位布局）；双击跳转/右键返回在编辑模式外照常生效。
+- **大地图导航**（`maps.js`）：双击跳转图标进入对应 link 地图（单击改为仅选中高亮），双击点位在新页打开其首张地图；右键后退到上一层大地图（`info.parentMap`）。
+
+### 修复
+
+- **670000200 背景整体错位（悬浮森林/假海面带/整屏竖细线）**（`webmap.js`，两个独立根因）：
+  - **根因 1 · 背景视差中心取错**：`computeMapCenter` 曾把 `miniMap.centerX/centerY` 当作背景视差中心 `MAP_CENTER`，
+    但客户端从不读小地图坐标做视差——670000200 的小地图数据已失效（centerY=-928，实际内容在 y 1185..2340），
+    导致所有 `ry≠0` 的背景层整体上移数百虚拟像素：松林/田野/海面条带悬浮在半空、天空渐变条带垂直平铺在画面中部形成"假海面横带"。
+    修复：`MAP_CENTER` 改为取 `MAP_VR`（info 取景范围，缺省回退立足点包围盒）的中心，与客户端 `draw_layer` 语义一致。
+  - **根因 2 · 平铺拷贝亚像素缝隙**：`drawOneBack` 的 `blit` 对屏幕坐标 `Math.round` 取整，但绘制宽度 `w*z` 是分数
+    （缩放≠整数倍时），相邻平铺拷贝间留 0.2~0.4px 缝隙露出画布底色渐变 → 整屏出现约 25px 等间距竖细线（天空条 71px→25.2px）。
+    修复：`blit` 改用分数坐标直接绘制，相邻拷贝共享精确边界（`sxp_k + w*z == sxp_{k+1}`），无缝；flip 路径同步修正。
+    瓦片/物件绘制本就是分数坐标（`W2SC` 无取整），不受影响。
+  - 用 Python 按 `drawOneBack` 精确语义复现了截图全部伪影，修正后重跑模拟确认：天空连续、背景带贴合地平线、竖线消失。
+- **670000200 生命与地板不显示（治根）**：根因是 `sprites/` 只有一份手工挑选的精灵集子集——`Tile_woodMarble`、
+  `Mob_9400509/9400515/9400516`、`Back_*` 等地图实际引用的集合从未导出，前端 `drawTiles/drawLife` 找不到 manifest 就直接跳过
+  （tile 无图、life 只剩占位圆点）。修复：`server.py` 新增 `ensure_map_sprites` + `_ensure_life_sprites`，
+  `/api/map` 解析地图后按实际引用（各层 `info.tS`、`back.bS`、`life` 的 Mob/Npc id）自动导出缺失精灵集，并随响应 `sprites` 字段下发、
+  前端合并进 `SPRITES`（首次加载即渲染，无需二次刷新）；Mob/Npc 的 link 转发图（本体无画面）自动别名导出。
+  任何地图（含全部官方图）开箱即渲染，而非只修一张图。另：`drawLife` 无 `stand` 动作时回退 `move/fly/jump` 等首个可用动作。
+- **大地图 `MapLink` 跳转图标与 `MapList path` 路线定位错位**（`maps.js`）：
+  - 根因：绘制时把 canvas 的 `origin` 当成了 top-left 坐标（`TL = +origin`）。WZ canvas 的 `origin` 是画布内
+    锚点，应与 `BaseImg.origin` 锚点对齐，即 `top-left = -origin`（与底图同一画法）。
+  - 定量验证：以两张截图（游戏 / 编辑器）做模板匹配标定（编辑器 zoom≈1.9408、底图左上角≈(57,49)；游戏 1.5x），
+    逐点核对 102 个黄点与 XML spot 全部吻合；用修复后公式在游戏截图中命中「诺特勒斯」(TL=center-rel
+    (58,135)) 与「林中之城」((−105,−23)) 横幅，与 `linkImg.origin` 取负完全一致。
+  - 语义澄清：底图本身已含横幅常态美术；`linkImg` 是悬停高亮版贴图（与底图区域像素差异 >90%），游戏内
+    悬停时叠加在原位"变色"。编辑器改为：平时只显示底图横幅 + 细边框提示可点区域，悬停时在
+    `TL = -origin` 处叠加 `linkImg` 高亮图（与游戏行为一致），点击跳转命中区同步改为 `-origin`。
+  - `MapList/*/path`（路线段/迷你地图标签）同样按 `TL = -origin` 锚定；游戏中只对当前位置/选中点位显示
+    （WorldMap.img 中多个 spot 的 path 共享同一锚点，常驻会重叠），编辑器改为只绘制选中或命中的点位。
+
+### 新增
+
+- **一键生成游戏内小地图**（编辑器工具栏「🧭 生成小地图」）：
+  - 前端 `webmap.js`：按当前绘制的地图，`info VR`（缺失退回立足点包围盒）定世界范围，`mag = ceil(log2(max(W,H)/512))`；
+    离屏整图渲染（复用 `drawBacks/drawTiles/drawObjs` + `PV/RCAM` 虚拟视口通道，`ctx/cv` 改 `let` 可切换），
+    面积上限 3000 万像素防超大图爆内存；缩略到 1/2^mag 后叠加立足点黄线 / 绳梯紫线 / 传送门红点；
+    `POST /api/minimap/regen` 写入游戏。
+  - 后端 `server.py`：`/api/minimap/regen` — `wzimg` 更新 `miniMap` 的 `width/height/centerX/centerY/mag`
+    → `wzcli addcanvas` 原子替换 `miniMap/canvas` 位图 → `sync_xml_from_img` 双端同步；失败自动从 `.webbak` 回滚。
+  - 玩家绿点位置由这组参数决定（`mx=(wx-centerX)/2^mag+W/2`），范围重算后绿点始终正确；
+    `centerX/centerY = VR 中心`（与官方数据一致）。编辑器新增「小地图宽」选择器（96~512 + 自定义）：
+    v83 客户端窗口 = 图片原尺寸不缩放，画布 ≤300px 才能整图常显不滚动（默认 256 推荐）。
+  - 端到端验证：合成 PNG 写入 → `wzcli verify` 深度解析 OK → XML 同步 → `/api/minimap` 缓存按 mtime/size 自动失效；
+    测试后已恢复原始 .img 与 XML。
+- **小地图 / 大地图 Canvas 画布**（`maps.html` + `maps.js`，编辑器工具栏「🗺 地图画布」入口，支持 `?map=` / `?tab=` / `?mode=`）：
+  - 小地图：读取 `miniMap` 节点（`canvas` / `width` / `height` / `centerX` / `centerY` / `mag`），按 `scale = 1/2^mag`、
+    `mx = (wx-centerX)*scale + W/2`、`my = (wy-centerY)*scale + H/2` 换算；提供「原图 / 叠加 / 程序重绘」三种模式，
+    叠加立足点（#FFFF99）、绳梯（#BB77DD）、传送门红点、VR 视野框与网格；可拖动玩家点、坐标互算、导出 PNG；
+    叠加 `info.mapMark` 徽章（MapHelper.img/mark）。
+  - 大地图：解析 `WorldMap/WorldMap.img` 与 `WorldMapNNN.img` 的 `BaseImg`、`MapList`（spot / mapNo / path）、
+    `MapLink`（linkImg / linkMap / toolTip），高亮当前地图所在点位，支持区域切换、缩放平移、点选地图编号跳回编辑器。
+  - 后端新增 `/api/minimap`、`/api/worldmap`、`/api/worldmap/find` 与 `/mapcanvases/*` 静态路由；
+    用 `wzcli exportpng` 导出 canvas 并按源文件 mtime/size 签名缓存到 `mapcanvases/`（已加 .gitignore），全程只读。
+
 ## [2026-12-25]
 
 ### 修复

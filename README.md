@@ -91,6 +91,20 @@ python -X utf8 -I server.py 9000   # 指定端口
 | 传送门 / 绳梯 | 使用对应绘制工具，属性面板修改 `pt` / `tm` / `tn` 等字段 |
 | 游戏视野预览 | 工具栏「🎮」按钮，取景框可拖动、双击复位 |
 
+### 小地图 / 大地图画布
+
+编辑器工具栏点「🗺 地图画布」打开 `/maps.html?map=<当前地图>`（也可直接访问），包含两个只读画布：
+
+- **小地图画布**：按 `miniMap` 节点绘制 `miniMap/canvas`（1/2<sup>mag</sup> 缩小的 16 位色位图），
+  世界坐标换算 `mx = (wx−centerX)/2^mag + canvasW/2`、`my = (wy−centerY)/2^mag + canvasH/2`。
+  支持「原图 / 叠加 / 程序重绘」三种模式：叠加层按立足点 `#FFFF99`、绳梯 `#BB77DD`、传送门红点绘制，
+  并叠加 `info.mapMark` 徽章与玩家点；程序重绘模式直接由当前地图几何现算，编辑后即时反映；可拖动定位、导出 PNG。
+- **大地图画布**：按 `WorldMap/WorldMap.img` 与 `WorldMapNNN.img` 绘制 `BaseImg` 底图、
+  `MapList` 点位（`spot` + `mapNo`，`type` 0=城镇 / 1=普通 / 2=副本组 / 3=总览区域）与
+  `MapLink` 跨区域跳转图标；自动定位当前地图所在点位，点地图编号可在编辑器中打开。
+
+后端通过 `wzcli exportpng` 导出 canvas 并按源文件签名缓存到 `mapcanvases/`，不修改客户端或服务端数据。
+
 ### 修改地图 BGM
 
 右侧「地图 BGM」默认折叠为一行，行右侧显示当前地图的 `info.bgm`；点击标题展开后，可在搜索框输入关键词过滤曲目，下拉选中后点「▶ 试听」在本机播放（不改动游戏），点「应用」写入地图 `info.bgm`（支持 `Ctrl+Z/Y` 撤销/重做）。
@@ -115,9 +129,11 @@ webmap/
 ├── server.py      # 后端：HTTP API、双端写入、缩放烘焙、草稿管理
 ├── webmap.js      # 前端：Canvas 2D 渲染与全部编辑交互
 ├── index.html     # 面板布局
+├── maps.html / maps.js  # 小地图 / 大地图 Canvas 画布（只读预览与程序重绘）
 ├── wzimg.py       # MapleStory 散装 .img 编解码器（MapleLib 的 Python 移植，含 WZ AES 解密）
 ├── map_list.txt   # 地图编号参考
 ├── sprites/       # 精灵 PNG 缓存（wzcli 导出生成，不入库）
+├── mapcanvases/   # 小地图/大地图 canvas PNG 缓存（运行时生成，不入库）
 ├── drafts/        # 草稿 JSON（运行时生成，不入库）
 └── baked_scales.json  # 缩放烘焙缓存（运行时生成）
 ```
@@ -181,6 +197,10 @@ import wzimg
 | `/api/preview` | GET | 素材代表帧缩略图（按需导出 + 缓存） |
 | `/api/export` | GET | 整图导出（合并动画帧 delay） |
 | `/api/client_res` | GET | 客户端实际分辨率（读 `config.ini`） |
+| `/api/minimap?map=<id>` | GET | 小地图节点与 canvas PNG 地址、mapMark 标记资源 |
+| `/api/minimap/regen` | POST | 写入前端生成的小地图（scene PNG + width/height/centerX/centerY/mag）到地图 .img：wzimg 更新 miniMap 整数 → wzcli addcanvas 替换画布 → 同步双端 XML，失败自动回滚 |
+| `/api/worldmap?region=<name>` / `?map=<id>` | GET | 大地图区域的底图、点位、跳转图标；按地图编号自动定位区域 |
+| `/api/worldmap/find?map=<id>` | GET | 反查地图编号所属的大地图区域与点位 |
 | `/api/bgms` | GET | 客户端 `Sound/Bgm*.img` 全部 BGM 曲目清单（含 `custom` 自定义曲目） |
 | `/api/bgm/audio?name=Bgm03/SnowyVillage` | GET | 提取指定曲目的 MP3 供浏览器试听（支持 `Range`） |
 | `/api/bgm/import` | POST | 按需导入指定 MP3 到 `Sound/BgmCustom.img` 并同步服务端 XML |

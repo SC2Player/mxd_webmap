@@ -1,0 +1,222 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>小地图 / 大地图画布 · 北斗地图编辑器</title>
+<style>
+  :root { --bg:#1c1f26; --panel:#242832; --card:#2c313d; --line:#3a4152;
+          --txt:#cfd3dc; --dim:#8a93a3; --acc:#8fd0ff; --gold:#ffd76e; --green:#2c6e49; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt); font:13px/1.45 system-ui; }
+  header { height:46px; background:#20242d; border-bottom:1px solid var(--line);
+           display:flex; align-items:center; gap:10px; padding:0 12px; }
+  header h2 { margin:0; font-size:14px; color:var(--acc); white-space:nowrap; }
+  header input { width:110px; background:#1a1d24; color:#e6e9ef; border:1px solid var(--line); border-radius:3px; padding:3px 6px; }
+  button { background:#3d6fb4; color:#fff; border:0; border-radius:4px; padding:4px 10px; cursor:pointer; }
+  button:hover { filter:brightness(1.12); }
+  button.gray { background:#4a5262; } button.green { background:var(--green); }
+  button.tab { background:transparent; color:var(--dim); border-bottom:2px solid transparent; border-radius:0; padding:12px 12px; }
+  button.tab.on { color:var(--gold); border-bottom-color:var(--gold); }
+  a { color:var(--acc); text-decoration:none; }
+  select { background:#1a1d24; color:#e6e9ef; border:1px solid var(--line); border-radius:3px; padding:3px 4px; max-width:100%; }
+  .tabs { display:flex; gap:2px; margin-left:6px; }
+  .spacer { flex:1; }
+  main { display:flex; height:calc(100vh - 46px); }
+  .pane { display:none; flex:1; min-width:0; }
+  .pane.on { display:flex; }
+  .stage { flex:1; position:relative; overflow:auto; background:
+      linear-gradient(45deg,#232731 25%,transparent 25%),linear-gradient(-45deg,#232731 25%,transparent 25%),
+      linear-gradient(45deg,transparent 75%,#232731 75%),linear-gradient(-45deg,transparent 75%,#232731 75%),
+      #1a1d24; background-size:20px 20px; background-position:0 0,0 10px,10px -10px,-10px 0; }
+  .stage canvas { display:block; position:absolute; left:0; top:0; cursor:crosshair; image-rendering:pixelated; }
+  .side { width:310px; flex-shrink:0; background:var(--panel); border-left:1px solid var(--line); overflow-y:auto; padding:10px; }
+  h3 { margin:12px 0 6px; font-size:13px; color:var(--acc); border-bottom:1px solid var(--line); padding-bottom:4px; }
+  h3:first-child { margin-top:0; }
+  .card { background:var(--card); border-radius:6px; padding:7px 9px; margin-bottom:8px; }
+  .row { display:flex; gap:5px; align-items:center; margin:4px 0; flex-wrap:wrap; }
+  .row label { color:var(--dim); min-width:64px; }
+  .hint { color:var(--dim); font-size:11px; }
+  .kv { font-family:ui-monospace,Consolas,monospace; font-size:11px; color:var(--gold); }
+  .btnrow { display:flex; gap:4px; flex-wrap:wrap; }
+  .btnrow button { flex:1; min-width:44px; }
+  .chip { padding:2px 5px; border:1px solid var(--line); border-radius:4px; background:#1a1d24; color:var(--dim); cursor:pointer; font-size:10.5px; white-space:nowrap; }
+  .chip.on { background:var(--green); color:#fff; border-color:#3f8f62; }
+  .list { max-height:210px; overflow:auto; background:#1a1d24; border-radius:4px; padding:4px; }
+  .item { padding:4px 6px; border-radius:3px; cursor:pointer; font-size:11px; display:flex; gap:6px; align-items:center; }
+  .item:hover { background:#31435e; }
+  .item.on { background:#2c6e49; color:#fff; }
+  .item .id { font-family:ui-monospace,Consolas,monospace; color:var(--gold); }
+  .item.on .id { color:#fff; }
+  #miniHud, #worldHud { position:absolute; right:10px; top:10px; text-align:right; background:rgba(20,23,30,.86); border:1px solid var(--line);
+         border-radius:5px; padding:5px 9px; font:11px/1.5 ui-monospace,Consolas,monospace; pointer-events:none; z-index:3; }
+  #toast { position:fixed; bottom:14px; left:50%; transform:translateX(-50%); background:var(--green);
+           padding:6px 14px; border-radius:6px; display:none; z-index:20; }
+  .doc { max-width:920px; margin:20px auto; padding:0 18px 40px; }
+  .doc pre { background:#1a1d24; border:1px solid var(--line); border-radius:6px; padding:10px 12px;
+             overflow:auto; color:#d6e4f0; font-size:12px; }
+  .doc code { color:var(--gold); }
+  .doc table { border-collapse:collapse; width:100%; margin:8px 0; }
+  .doc th,.doc td { border:1px solid var(--line); padding:5px 8px; text-align:left; font-size:12px; }
+  .doc th { background:#2c313d; color:var(--acc); }
+</style>
+</head>
+<body>
+<header>
+  <h2>🗺 小地图 / 大地图画布</h2>
+  <input id="mapInput" placeholder="地图编号" value="100010000">
+  <button id="btnLoad" class="green">载入地图</button>
+  <div class="tabs">
+    <button class="tab on" data-tab="mini">小地图画布</button>
+    <button class="tab" data-tab="world">大地图画布</button>
+    <button class="tab" data-tab="doc">绘制原理</button>
+  </div>
+  <div class="spacer"></div>
+  <a href="/" id="backEditor">← 返回地图编辑器</a>
+</header>
+
+<main>
+  <!-- 小地图 -->
+  <section class="pane on" id="pane-mini">
+    <div class="stage" id="miniStage">
+      <canvas id="miniCanvas"></canvas>
+      <div id="miniHud"></div>
+    </div>
+    <div class="side">
+      <h3>小地图 (miniMap)</h3>
+      <div class="card">
+        <div class="row"><label>绘制模式</label>
+          <div class="btnrow" id="miniMode">
+            <button class="chip on" data-mode="original">原图</button>
+            <button class="chip" data-mode="overlay">叠加</button>
+            <button class="chip" data-mode="regen">程序重绘</button>
+          </div>
+        </div>
+        <div class="row"><label>像素缩放</label>
+          <div class="btnrow" id="miniZoom">
+            <button class="chip" data-z="0">自适应</button>
+            <button class="chip" data-z="1">1×</button>
+            <button class="chip" data-z="2">2×</button>
+            <button class="chip" data-z="4">4×</button>
+            <button class="chip" data-z="8">8×</button>
+          </div>
+        </div>
+        <div class="row"><label>叠加层</label>
+          <div class="btnrow" id="miniLayers">
+            <button class="chip on" data-l="fh">立足点</button>
+            <button class="chip on" data-l="lr">绳梯</button>
+            <button class="chip on" data-l="portal">传送门</button>
+            <button class="chip on" data-l="vr">VR 视野</button>
+            <button class="chip" data-l="grid">网格</button>
+          </div>
+        </div>
+        <div class="btnrow" style="margin-top:8px">
+          <button id="btnMiniExport" class="green">导出 PNG</button>
+          <button id="btnMiniReload" class="gray">重新读取</button>
+        </div>
+      </div>
+
+      <h3>节点数据</h3>
+      <div class="card kv" id="miniInfo">加载中...</div>
+
+      <h3>玩家位置 (世界坐标 → 小地图)</h3>
+      <div class="card">
+        <div class="row"><label>X / Y</label>
+          <input id="px" type="number" style="width:76px;background:#1a1d24;color:#e6e9ef;border:1px solid var(--line);padding:2px 4px">
+          <input id="py" type="number" style="width:76px;background:#1a1d24;color:#e6e9ef;border:1px solid var(--line);padding:2px 4px">
+          <button id="btnPos">定位</button>
+        </div>
+        <div class="hint">也可直接拖动小地图上的绿色玩家点；把鼠标移到画布上可读出世界坐标。</div>
+      </div>
+      <div class="hint">原图 = WZ 里的 <code>miniMap/canvas</code>（16 位色，1/2^mag 缩放）；程序重绘 = 用当前地图的立足点/绳梯/传送门现算，编辑后即时反映。</div>
+    </div>
+  </section>
+
+  <!-- 大地图 -->
+  <section class="pane" id="pane-world">
+    <div class="stage" id="worldStage">
+      <canvas id="worldCanvas"></canvas>
+      <div id="worldHud"></div>
+    </div>
+    <div class="side">
+      <h3>大地图 (WorldMap)</h3>
+      <div class="card">
+        <div class="row"><label>区域</label><select id="regionSel" style="flex:1"></select></div>
+        <div class="row"><label>上级</label><span id="parentMap" class="kv"></span></div>
+        <div class="row"><label>缩放</label>
+          <div class="btnrow" id="worldZoom">
+            <button class="chip" data-z="0.5">50%</button>
+            <button class="chip on" data-z="1">100%</button>
+            <button class="chip" data-z="1.5">150%</button>
+            <button class="chip" data-z="2">200%</button>
+          </div>
+        </div>
+        <div class="btnrow" style="margin-top:6px">
+          <button id="btnLocate" class="green">定位当前地图</button>
+          <button id="btnWorldReset" class="gray">复位视图</button>
+        </div>
+      </div>
+      <h3>大地图编辑</h3>
+      <div class="card" id="worldEditCard">
+        <div class="btnrow">
+          <button id="btnWorldEdit" class="gray">✏ 进入编辑</button>
+          <button id="btnWorldSave" class="green" disabled>保存区域</button>
+        </div>
+        <div class="btnrow" style="margin-top:6px">
+          <button id="btnAddSpot" class="chip">＋点位</button>
+          <button id="btnAddLink" class="chip">＋跳转</button>
+          <button id="btnDelSel" class="chip">删除选中</button>
+        </div>
+        <div class="row" style="margin-top:6px"><label>底图</label>
+          <input type="file" id="worldBaseFile" accept="image/png,image/jpeg" style="display:none">
+          <button id="btnWorldBase" class="gray" style="flex:1">上传自定义底图</button>
+        </div>
+        <div id="worldEditForm" style="margin-top:6px"></div>
+        <div class="hint">编辑模式: 单击选中点位/跳转并拖动调整位置，画布空白处点击可放置待添加元素，Delete 删除选中项。官方区域保存时会提示另起自定义名；自定义区域存于 worldmaps/ 目录，不改动 WZ 数据。</div>
+      </div>
+      <h3>当前点位</h3>
+      <div class="card" id="spotInfo">点击地图上的点位查看所含地图编号</div>
+      <h3>本区域点位 / 跳转</h3>
+      <div class="list" id="spotList"></div>
+      <div class="hint" style="margin-top:6px">蓝点 = 普通地图点，黄点 = 城镇/特殊，橙框 = 跨区域跳转图标；点击点位或跳转可切换/载入地图。</div>
+    </div>
+  </section>
+
+  <!-- 绘制原理 -->
+  <section class="pane" id="pane-doc">
+    <div class="doc">
+      <h2>绘制原理速览</h2>
+      <h3>1. 小地图（地图内 miniMap）</h3>
+      <p>数据来自 <code>Data/Map/Map/MapN/&lt;id&gt;.img</code> 的 <code>miniMap</code> 节点：
+         <code>canvas</code>（1/2<sup>mag</sup> 缩小的 16 位 RGB565 像素图）、<code>width/height</code>（世界尺寸）、
+         <code>centerX/centerY</code>（世界中心）、<code>mag</code>（缩放指数）。世界坐标映射到小地图像素：</p>
+      <pre>scale = 1 / (1 &lt;&lt; mag)
+mx = (wx - centerX) * scale + canvasW / 2
+my = (wy - centerY) * scale + canvasH / 2
+逆变换: wx = (mx - canvasW/2) / scale + centerX,  wy = (my - canvasH/2) / scale + centerY</pre>
+      <p>生成的像素图由「整图缩略 + 立足点亮黄 #FFFF99 + 绳梯紫 #BB77DD + 传送门红点」构成，
+         运行时客户端再叠加 <code>info.mapMark</code> 图标（<code>MapHelper.img/mark/&lt;name&gt;</code>）、
+         玩家点（<code>MapHelper.img/minimap/user</code>）等。若 <code>info.hideMinimap=1</code> 则不显示。</p>
+
+      <h3>2. 大地图（WorldMap）</h3>
+      <p>由 <code>Data/Map/WorldMap/WorldMap.img</code>（总览）和 <code>WorldMapNNN.img</code>（分区域）组成。</p>
+      <table>
+        <tr><th>节点</th><th>作用</th><th>绘制位置</th></tr>
+        <tr><td><code>BaseImg/0</code></td><td>区域底图 canvas + <code>origin</code></td><td>左上角 = 区域中心 − origin</td></tr>
+        <tr><td><code>MapList/i/spot</code></td><td>地图点位（相对底图中心）+ <code>mapNo/*</code> 地图编号</td><td>点位 = 区域中心 + spot</td></tr>
+        <tr><td><code>MapList/i/path</code></td><td>点位之间的路线 canvas</td><td>随 spot 一起绘制</td></tr>
+        <tr><td><code>MapLink/i/link/linkImg</code></td><td>跨区域跳转图标 + <code>linkMap</code> 目标区域</td><td>左上角 = 区域中心 + origin</td></tr>
+      </table>
+      <p><code>type</code> 区分点位：0=城镇、1=普通地图、2=带 <code>title</code> 的副本组、3=总览区域/特殊点。
+         当前所在地图可通过 <code>/api/worldmap/find?map=&lt;id&gt;</code> 反查到区域与点位。</p>
+
+      <h3>3. 数据来源与缓存</h3>
+      <p>后端用 <code>wzcli exportpng</code> 把对应 <code>.img</code> 的 canvas 解出为 PNG，缓存在
+         <code>mapcanvases/</code>（按源文件 mtime/size 签名失效）；XML 提供节点结构与坐标。
+         整个过程只读游戏文件，不修改客户端或服务端数据。</p>
+    </div>
+  </section>
+</main>
+<div id="toast"></div>
+<script src="maps.js"></script>
+</body>
+</html>
